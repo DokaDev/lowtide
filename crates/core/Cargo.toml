@@ -1,0 +1,16 @@
+[package]
+name = "tide-core"
+description = "The UI-free core of tide: memory pressure, memory use and the apps holding it, on macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
