@@ -3,13 +3,14 @@
 use std::time::Duration;
 
 pub const USAGE: &str = "\
-lowtide: memory pressure of your Mac, in a terminal pane a few rows high
+lowtide: memory pressure and CPU of your Mac, in a terminal pane a few rows high
 
 Usage: lowtide [options]
 
 Options:
   -i, --interval <secs>  how often to read memory, 0.25 to 10 (default 1)
-  -n, --apps <count>     apps to rank by memory, 0 to 20 (default 3; none with --once)
+  -n, --apps <count>     apps to rank by memory and by CPU, 0 to 20
+                         (default 3 a side; none with --once)
       --once             print one line and exit, for scripts and status bars
       --tmux             like --once, with tmux colour codes, for `status-right`
   -h, --help             print this help

@@ -31,7 +31,20 @@ pub struct AppUsage {
     pub name: String,
     /// The summed footprint of its processes, in bytes.
     pub bytes: u64,
+    /// CPU use since the sweep before, in percent of one core as Activity Monitor shows it:
+    /// 250 is two and a half cores busy.
+    pub cpu: u32,
     pub processes: u32,
+}
+
+/// The apps of one sweep, ranked two ways.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ranking {
+    /// Largest footprint first.
+    pub memory: Vec<AppUsage>,
+    /// Busiest first; empty after the first sweep, which has nothing to compare with, and
+    /// without apps using any CPU.
+    pub cpu: Vec<AppUsage>,
 }
 
 /// What one process holds.
@@ -41,6 +54,10 @@ pub struct Usage {
     pub footprint: u64,
     /// When the process started; with the pid, it tells a reused pid from the old process.
     pub start: u64,
+    /// The same start, in nanoseconds on the awake clock of [`ProcSource::now`].
+    pub started_ns: u64,
+    /// CPU time used so far, user and system, in nanoseconds.
+    pub cpu_ns: u64,
 }
 
 /// Where process facts come from: the kernel, or a script in tests.
@@ -56,6 +73,9 @@ pub trait ProcSource {
     fn info(&self, pid: i32) -> Option<(i32, String)>;
     /// The arguments it was started with.
     fn args(&self, pid: i32) -> Option<Vec<String>>;
+    /// Nanoseconds on a clock that stops while the Mac sleeps, as process CPU time does; process
+    /// start times are on it too.
+    fn now(&self) -> u64;
 }
 
 /// The running Mac.
@@ -80,6 +100,9 @@ impl ProcSource for MacProcs {
     }
     fn args(&self, pid: i32) -> Option<Vec<String>> {
         mac::args(pid)
+    }
+    fn now(&self) -> u64 {
+        mac::awake_ns()
     }
 }
 
@@ -251,6 +274,8 @@ struct Seen {
     /// Worked out a second time: a process caught between fork and exec is named after what it
     /// became, not the shell it was a moment before.
     settled: bool,
+    /// CPU time at the last sweep.
+    cpu_ns: u64,
 }
 
 /// Sweeps every process and ranks the apps. A sweep of ~1300 processes takes a few ms; the
@@ -262,8 +287,11 @@ pub struct AppSampler<S: ProcSource = MacProcs> {
     seen: HashMap<(i32, u64), Seen>,
     names: Vec<String>,
     index: HashMap<String, usize>,
-    totals: Vec<(u64, u32)>,
+    /// Per group: bytes, processes, CPU nanoseconds since the last sweep.
+    totals: Vec<(u64, u32, u64)>,
     sweep: u64,
+    /// When the last sweep ran, on [`ProcSource::now`]'s clock.
+    swept_at: Option<u64>,
     unreadable: usize,
 }
 
@@ -283,6 +311,7 @@ impl<S: ProcSource> AppSampler<S> {
             index: HashMap::new(),
             totals: Vec::new(),
             sweep: 0,
+            swept_at: None,
             unreadable: 0,
         }
     }
@@ -297,13 +326,13 @@ impl<S: ProcSource> AppSampler<S> {
             return g;
         }
         self.names.push(name.clone());
-        self.totals.push((0, 0));
+        self.totals.push((0, 0, 0));
         self.index.insert(name, self.names.len() - 1);
         self.names.len() - 1
     }
 
-    /// The `top` apps holding the most memory, largest first.
-    pub fn sample(&mut self, top: usize) -> Vec<AppUsage> {
+    /// The `top` apps holding the most memory, and the `top` busiest.
+    pub fn sample(&mut self, top: usize) -> Ranking {
         if self.names.len() > MAX_GROUPS {
             self.seen.clear();
             self.names.clear();
@@ -311,9 +340,12 @@ impl<S: ProcSource> AppSampler<S> {
         }
         self.sweep += 1;
         self.unreadable = 0;
+        let now = self.source.now();
+        let last_sweep = self.swept_at.replace(now);
+        let elapsed = last_sweep.map(|t| now.saturating_sub(t)).filter(|&e| e > 0).map(|e| e as f64 / 1e9);
         self.source.pids(&mut self.pids);
         self.totals.clear();
-        self.totals.resize(self.names.len(), (0, 0));
+        self.totals.resize(self.names.len(), (0, 0, 0));
 
         for i in 0..self.pids.len() {
             let pid = self.pids[i];
@@ -322,34 +354,49 @@ impl<S: ProcSource> AppSampler<S> {
                 continue;
             };
             let key = (pid, usage.start);
-            let group = match self.seen.get(&key).copied() {
+            let previous = self.seen.get(&key).copied();
+            let group = match previous {
                 Some(seen) if seen.settled => seen.group,
-                previous => {
-                    let group = group_of(&self.source, pid);
-                    let group = self.intern(group);
-                    let settled = previous.is_some();
-                    self.seen.insert(key, Seen { group, sweep: self.sweep, settled });
-                    group
+                _ => {
+                    let name = group_of(&self.source, pid);
+                    self.intern(name)
                 }
             };
-            if let Some(seen) = self.seen.get_mut(&key) {
-                seen.sweep = self.sweep;
-            }
+            // A process first seen now counts all its CPU time if it started since the last sweep
+            // (a short-lived compiler, say); an older one has nothing to compare with yet.
+            let cpu = match previous {
+                Some(seen) => usage.cpu_ns.saturating_sub(seen.cpu_ns),
+                None if last_sweep.is_some_and(|t| usage.started_ns >= t) => usage.cpu_ns,
+                None => 0,
+            };
+            self.seen.insert(key, Seen { group, sweep: self.sweep, settled: previous.is_some(), cpu_ns: usage.cpu_ns });
             let total = &mut self.totals[group];
             total.0 = total.0.saturating_add(usage.footprint);
             total.1 += 1;
+            total.2 = total.2.saturating_add(cpu);
         }
         let sweep = self.sweep;
         self.seen.retain(|_, seen| seen.sweep == sweep);
 
-        let mut ranked: Vec<(usize, u64, u32)> =
-            self.totals.iter().enumerate().filter(|(_, t)| t.1 > 0).map(|(g, &(bytes, n))| (g, bytes, n)).collect();
-        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| self.names[a.0].cmp(&self.names[b.0])));
-        ranked
-            .into_iter()
-            .take(top)
-            .map(|(g, bytes, processes)| AppUsage { name: self.names[g].clone(), bytes, processes })
-            .collect()
+        let apps: Vec<AppUsage> = self
+            .totals
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.1 > 0)
+            .map(|(g, &(bytes, processes, cpu_ns))| AppUsage {
+                name: self.names[g].clone(),
+                bytes,
+                cpu: elapsed.map_or(0, |e| (cpu_ns as f64 / 1e9 / e * 100.0).round() as u32),
+                processes,
+            })
+            .collect();
+        let mut memory = apps.clone();
+        memory.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+        memory.truncate(top);
+        let mut cpu: Vec<AppUsage> = apps.into_iter().filter(|a| a.cpu > 0).collect();
+        cpu.sort_unstable_by(|a, b| b.cpu.cmp(&a.cpu).then_with(|| a.name.cmp(&b.name)));
+        cpu.truncate(top);
+        Ranking { memory, cpu }
     }
 }
 
@@ -367,12 +414,14 @@ mod tests {
         owner: Option<i32>,
         path: Option<String>,
         args: Option<Vec<String>>,
+        cpu_ms: u64,
     }
 
     #[derive(Default)]
     struct Fake {
         procs: Vec<Proc>,
         lookups: Cell<u32>,
+        clock: Cell<u64>,
     }
 
     impl Fake {
@@ -385,6 +434,7 @@ mod tests {
                 owner,
                 path: (!path.is_empty()).then(|| path.to_owned()),
                 args: None,
+                cpu_ms: 0,
             });
             self.procs.last_mut().unwrap()
         }
@@ -405,7 +455,12 @@ mod tests {
             out.extend(self.procs.iter().map(|p| p.pid));
         }
         fn usage(&self, pid: i32) -> Option<Usage> {
-            self.get(pid).filter(|p| p.mib > 0).map(|p| Usage { footprint: p.mib << 20, start: p.start })
+            self.get(pid).filter(|p| p.mib > 0).map(|p| Usage {
+                footprint: p.mib << 20,
+                start: p.start,
+                started_ns: p.start,
+                cpu_ns: p.cpu_ms * 1_000_000,
+            })
         }
         fn responsible(&self, pid: i32) -> Option<i32> {
             self.lookups.set(self.lookups.get() + 1);
@@ -420,11 +475,14 @@ mod tests {
         fn args(&self, pid: i32) -> Option<Vec<String>> {
             self.get(pid).and_then(|p| p.args.clone())
         }
+        fn now(&self) -> u64 {
+            self.clock.get()
+        }
     }
 
     fn top(f: Fake, n: usize) -> Vec<(String, u64, u32)> {
         let mut s = AppSampler::new(f);
-        s.sample(n).into_iter().map(|a| (a.name, a.bytes >> 20, a.processes)).collect()
+        s.sample(n).memory.into_iter().map(|a| (a.name, a.bytes >> 20, a.processes)).collect()
     }
 
     fn row(name: &str, mib: u64, n: u32) -> (String, u64, u32) {
@@ -513,7 +571,7 @@ mod tests {
         f.add(1, 0, 0, None, "/sbin/launchd"); // footprint 0 stands in for EPERM here
         f.add(60, 1, 10, None, "");
         let mut s = AppSampler::new(f);
-        assert_eq!(s.sample(3), [AppUsage { name: "pid 60".into(), bytes: 10 << 20, processes: 1 }]);
+        assert_eq!(s.sample(3).memory, [AppUsage { name: "pid 60".into(), bytes: 10 << 20, cpu: 0, processes: 1 }]);
         assert_eq!(s.unreadable(), 1);
     }
 
@@ -538,9 +596,9 @@ mod tests {
         let mut f = Fake::default();
         f.add(70, 1, 5, Some(70), "/bin/sh");
         let mut s = AppSampler::new(f);
-        assert_eq!(s.sample(3)[0].name, "sh");
+        assert_eq!(s.sample(3).memory[0].name, "sh");
         s.source.procs[0].path = Some("/usr/local/bin/server".into());
-        assert_eq!(s.sample(3)[0].name, "server");
+        assert_eq!(s.sample(3).memory[0].name, "server");
     }
 
     #[test]
@@ -548,9 +606,9 @@ mod tests {
         let mut f = Fake::default();
         f.add(10, 1, 500, Some(10), CHROME);
         let mut s = AppSampler::new(f);
-        assert_eq!(s.sample(3)[0].name, "Google Chrome");
+        assert_eq!(s.sample(3).memory[0].name, "Google Chrome");
         s.source.procs[0] = Proc { start: 2, mib: 7, path: Some("/usr/bin/vim".into()), ..s.source.procs[0].clone() };
-        assert_eq!(s.sample(3), [AppUsage { name: "vim".into(), bytes: 7 << 20, processes: 1 }]);
+        assert_eq!(s.sample(3).memory, [AppUsage { name: "vim".into(), bytes: 7 << 20, cpu: 0, processes: 1 }]);
         assert_eq!(s.seen.len(), 1);
     }
 
@@ -574,11 +632,43 @@ mod tests {
         assert!(is_interpreter("python3.12") && is_interpreter("node") && !is_interpreter("pythonista"));
     }
 
+    #[test]
+    fn cpu_is_the_time_used_between_sweeps_per_second() {
+        let mut f = Fake::default();
+        f.add(10, 1, 500, Some(10), CHROME);
+        f.add(11, 10, 300, Some(10), RENDERER);
+        f.add(20, 1, 900, Some(20), "/usr/local/bin/idle");
+        let mut s = AppSampler::new(f);
+        assert!(s.sample(3).cpu.is_empty());
+        s.source.clock.set(2_000_000_000);
+        s.source.procs[0].cpu_ms = 1000; // half a core over 2 s
+        s.source.procs[1].cpu_ms = 4000; // two cores
+        let r = s.sample(3);
+        assert_eq!(r.cpu.len(), 1);
+        assert_eq!((r.cpu[0].name.as_str(), r.cpu[0].cpu), ("Google Chrome", 250));
+        assert_eq!(r.memory[0].name, "idle");
+    }
+
+    #[test]
+    fn a_process_started_since_the_last_sweep_counts_all_its_cpu() {
+        let mut f = Fake::default();
+        f.add(10, 1, 50, Some(10), "/usr/bin/make");
+        let mut s = AppSampler::new(f);
+        s.source.clock.set(1_000_000_000);
+        s.sample(3);
+        s.source.clock.set(3_000_000_000);
+        let p = s.source.add(11, 1, 100, Some(11), "/usr/bin/cc");
+        p.start = 2_000_000_000; // started between the sweeps, 1 s of CPU since
+        p.cpu_ms = 1000;
+        let r = s.sample(3);
+        assert_eq!((r.cpu[0].name.as_str(), r.cpu[0].cpu), ("cc", 50));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn samples_this_mac() {
         let mut s = AppSampler::default();
-        let top = s.sample(3);
+        let top = s.sample(3).memory;
         assert!(!top.is_empty());
         assert!(top.windows(2).all(|w| w[0].bytes >= w[1].bytes));
     }

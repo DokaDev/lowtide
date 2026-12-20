@@ -1,56 +1,96 @@
-//! The screen: the pressure graph on the left, the figures beside it, the apps on the right.
-//! Built for a pane 1 to 7 rows high; every row added shows more. When the pane narrows the
-//! apps go first, then the graph; the pressure figure stays to the last.
+//! The screen, from left to right: the busiest apps, the CPU figures, the graph with both
+//! lines, the memory figures, the apps holding the most memory. Built for a pane 1 to 7 rows
+//! high; every row added shows more. When the pane narrows the busiest apps go first, then the
+//! memory apps, the CPU figures and the graph; the memory figures stay to the last.
 
-use lowtide_core::AppUsage;
+use lowtide_core::{AppUsage, Cpu};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, RenderDirection, Sparkline, SparklineBar};
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::App;
 use crate::format;
+use crate::graph::LineGraph;
 use crate::theme::Theme;
 
 /// The graph is not worth drawing narrower than this.
 const GRAPH_MIN: u16 = 10;
-/// Between the graph, the figures and the apps.
+/// Between the columns.
 const SEPARATOR: &str = " │ ";
 const SEPARATOR_WIDTH: u16 = 3;
 /// App names longer than this are cut with an ellipsis.
 const APP_NAME_MAX: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    CpuApps,
+    CpuStats,
+    Graph,
+    MemStats,
+    MemApps,
+}
 
 pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
     let area = frame.area();
     if area.is_empty() {
         return;
     }
-    let stats = stats_lines(app, theme, area.height);
-    let apps = app_lines(&app.apps[..app.apps.len().min(app.app_count).min(usize::from(area.height))], theme);
-    let stats_w = width_of(&stats);
-    let apps_w = if apps.is_empty() { 0 } else { APPS_WIDTH };
+    let rows = usize::from(area.height);
+    let shown = app.app_count.min(rows);
+    let mem_stats = stats_lines(app, theme, area.height);
+    let cpu_stats = cpu_lines(app, theme, area.height);
+    let mem_apps = app_lines(&app.apps[..app.apps.len().min(shown)], theme, AppFigure::Memory);
+    let cpu_apps = app_lines(&app.cpu_apps[..app.cpu_apps.len().min(shown)], theme, AppFigure::Cpu);
 
-    let with_graph = GRAPH_MIN + SEPARATOR_WIDTH + stats_w;
-    if area.width < with_graph {
-        frame.render_widget(Paragraph::new(stats), area);
-        return;
+    let width = |part: Part| match part {
+        Part::CpuApps | Part::MemApps => APPS_WIDTH,
+        Part::CpuStats => width_of(&cpu_stats),
+        Part::Graph => GRAPH_MIN,
+        Part::MemStats => width_of(&mem_stats),
+    };
+    // Apps columns hold their place while the first sweep is still to come, so the graph does
+    // not jump when they arrive.
+    let mut parts = vec![Part::CpuApps, Part::CpuStats, Part::Graph, Part::MemStats, Part::MemApps];
+    if app.app_count == 0 {
+        parts.retain(|p| !matches!(p, Part::CpuApps | Part::MemApps));
     }
-    let with_apps = !apps.is_empty() && area.width >= with_graph + SEPARATOR_WIDTH + apps_w;
+    let needed = |parts: &[Part]| -> u16 {
+        parts.iter().map(|&p| width(p)).sum::<u16>() + SEPARATOR_WIDTH * (parts.len() as u16).saturating_sub(1)
+    };
+    for drop in [Part::CpuApps, Part::MemApps, Part::CpuStats, Part::Graph] {
+        if needed(&parts) <= area.width {
+            break;
+        }
+        parts.retain(|&p| p != drop);
+    }
 
-    let mut constraints =
-        vec![Constraint::Min(GRAPH_MIN), Constraint::Length(SEPARATOR_WIDTH), Constraint::Length(stats_w)];
-    if with_apps {
-        constraints.extend([Constraint::Length(SEPARATOR_WIDTH), Constraint::Length(apps_w)]);
+    let mut constraints = Vec::new();
+    for (i, &part) in parts.iter().enumerate() {
+        if i > 0 {
+            constraints.push(Constraint::Length(SEPARATOR_WIDTH));
+        }
+        constraints.push(if part == Part::Graph {
+            Constraint::Min(GRAPH_MIN)
+        } else {
+            Constraint::Length(width(part))
+        });
     }
     let cells = Layout::horizontal(constraints).split(area);
-    frame.render_widget(graph(app, theme, cells[0]), cells[0]);
-    frame.render_widget(separator(theme, area.height), cells[1]);
-    frame.render_widget(Paragraph::new(stats), cells[2]);
-    if with_apps {
-        frame.render_widget(separator(theme, area.height), cells[3]);
-        frame.render_widget(Paragraph::new(apps), cells[4]);
+    for (i, &part) in parts.iter().enumerate() {
+        let cell = cells[i * 2];
+        if i > 0 {
+            frame.render_widget(separator(theme, area.height), cells[i * 2 - 1]);
+        }
+        match part {
+            Part::CpuApps => frame.render_widget(Paragraph::new(cpu_apps.clone()), cell),
+            Part::CpuStats => frame.render_widget(Paragraph::new(cpu_stats.clone()), cell),
+            Part::Graph => frame.render_widget(LineGraph { app, theme }, cell),
+            Part::MemStats => frame.render_widget(Paragraph::new(mem_stats.clone()), cell),
+            Part::MemApps => frame.render_widget(Paragraph::new(mem_apps.clone()), cell),
+        }
     }
 }
 
@@ -58,21 +98,51 @@ fn width_of(lines: &[Line<'_>]) -> u16 {
     lines.iter().map(Line::width).max().unwrap_or(0).try_into().unwrap_or(u16::MAX)
 }
 
-/// The pressure history, newest at the right, one bar per column on a fixed 0–100 % scale,
-/// each bar in the colour of its level. Bars are scaled here rather than by the sparkline,
-/// whose rounding down would blank a low but nonzero bar.
-fn graph<'a>(app: &App, theme: &Theme, area: Rect) -> Sparkline<'a> {
-    let max = u64::from(area.height) * 8;
-    let bars: Vec<SparklineBar> = app
-        .history
-        .columns(app.per_column(), usize::from(area.width))
-        .map(|column| match column {
-            Some(p) => SparklineBar::from((u64::from(p.percent) * max).div_ceil(100).max(1))
-                .style(Style::new().fg(theme.level(p.level))),
-            None => SparklineBar::from(None::<u64>),
-        })
-        .collect();
-    Sparkline::default().max(max).direction(RenderDirection::RightToLeft).absent_value_symbol(" ").data(bars)
+/// The CPU figures, padded like the memory ones so the columns stay put.
+pub fn cpu_lines<'a>(app: &App, theme: &Theme, height: u16) -> Vec<Line<'a>> {
+    let label = Style::new().fg(theme.cpu());
+    let Some(cpu) = app.cpu else {
+        // As wide as the lines to come, so the graph does not move when they arrive.
+        let width = usize::from(width_of(&cpu_figure_lines(&Cpu::default(), theme, height)));
+        let waiting = Line::from(vec![
+            Span::styled("cpu ", label),
+            Span::styled(format!("{:<w$}", "   …", w = width.saturating_sub(4)), theme.dim()),
+        ]);
+        return vec![waiting];
+    };
+    cpu_figure_lines(&cpu, theme, height)
+}
+
+fn cpu_figure_lines<'a>(cpu: &Cpu, theme: &Theme, height: u16) -> Vec<Line<'a>> {
+    let label = Style::new().fg(theme.cpu());
+    let busy = Line::from(vec![
+        Span::styled("cpu ", label),
+        Span::styled(format!("{:>3}%", cpu.busy), label.add_modifier(Modifier::BOLD)),
+    ]);
+    let split = Line::from(vec![
+        Span::styled("usr ", label),
+        Span::styled(format!("{:>3}", cpu.user), theme.text()),
+        Span::styled(" sys ", label),
+        Span::styled(format!("{:>3}", cpu.system), theme.text()),
+    ]);
+    let load1 =
+        Line::from(vec![Span::styled("load ", label), Span::styled(format!("{:>5.1}", cpu.load[0]), theme.text())]);
+    let load = Line::from(vec![
+        Span::styled("load ", label),
+        Span::styled(format!("{:>5.1} {:>5.1} {:>5.1}", cpu.load[0], cpu.load[1], cpu.load[2]), theme.text()),
+    ]);
+    let cores =
+        Line::from(vec![Span::styled("cores ", label), Span::styled(format!("{:>4}", cpu.cores), theme.text())]);
+    match height {
+        0 | 1 => vec![busy],
+        2 => vec![busy, split],
+        3 => vec![busy, split, load1],
+        h => {
+            let mut lines = vec![busy, split, load, cores];
+            lines.truncate(usize::from(h));
+            lines
+        }
+    }
 }
 
 fn separator<'a>(theme: &Theme, height: u16) -> Paragraph<'a> {
@@ -148,7 +218,8 @@ pub fn stats_lines<'a>(app: &App, theme: &Theme, height: u16) -> Vec<Line<'a>> {
 }
 
 fn span_line<'a>(app: &App, theme: &Theme) -> Line<'a> {
-    let secs = app.interval.as_secs_f64() * app.per_column() as f64;
+    // Each column of the graph holds two readings side by side (braille is two dots wide).
+    let secs = app.interval.as_secs_f64() * app.per_column() as f64 * 2.0;
     Line::from(vec![Span::styled(format!("{}/col", per_column(secs)), theme.dim()), Span::styled("  z", theme.label())])
 }
 
@@ -166,14 +237,25 @@ pub fn per_column(secs: f64) -> String {
 /// graph.
 const APPS_WIDTH: u16 = 5 + 1 + APP_NAME_MAX as u16;
 
-/// One line per app: its memory right-aligned, then its name.
-pub fn app_lines<'a>(apps: &[AppUsage], theme: &Theme) -> Vec<Line<'a>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppFigure {
+    Memory,
+    Cpu,
+}
+
+/// One line per app: its figure right-aligned, then its name.
+pub fn app_lines<'a>(apps: &[AppUsage], theme: &Theme, figure: AppFigure) -> Vec<Line<'a>> {
+    let style = match figure {
+        AppFigure::Memory => theme.label(),
+        AppFigure::Cpu => Style::new().fg(theme.cpu()),
+    };
     apps.iter()
         .map(|a| {
-            Line::from(vec![
-                Span::styled(format!("{:>5} ", format::bytes(a.bytes)), theme.label()),
-                Span::styled(truncate(&a.name, APP_NAME_MAX), theme.text()),
-            ])
+            let value = match figure {
+                AppFigure::Memory => format!("{:>5} ", format::bytes(a.bytes)),
+                AppFigure::Cpu => format!("{:>4}% ", a.cpu.min(9999)),
+            };
+            Line::from(vec![Span::styled(value, style), Span::styled(truncate(&a.name, APP_NAME_MAX), theme.text())])
         })
         .collect()
 }

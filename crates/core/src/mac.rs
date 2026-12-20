@@ -125,6 +125,63 @@ pub(crate) fn vm_pages() -> io::Result<RawPages> {
     })
 }
 
+/// Nanoseconds of uptime, not counting sleep: the clock of `mach_absolute_time`, which process
+/// start times are on, and over which process CPU time can grow.
+pub(crate) fn awake_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid timespec to write to.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+}
+
+/// The CPU ticks of all cores since boot: user, system, idle, nice. 32-bit counters that wrap.
+pub(crate) fn cpu_ticks() -> io::Result<[u32; 4]> {
+    let mut info = MaybeUninit::<libc::host_cpu_load_info>::zeroed();
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `info` is HOST_CPU_LOAD_INFO_COUNT ints long, which is what the kernel writes.
+    let kr = unsafe {
+        libc::host_statistics(host(), libc::HOST_CPU_LOAD_INFO, info.as_mut_ptr().cast::<libc::integer_t>(), &mut count)
+    };
+    if kr != libc::KERN_SUCCESS || count < libc::HOST_CPU_LOAD_INFO_COUNT {
+        return Err(io::Error::other(format!("host_statistics(HOST_CPU_LOAD_INFO) failed: kern_return {kr}")));
+    }
+    // SAFETY: the kernel filled the structure.
+    let info = unsafe { info.assume_init() };
+    let t = info.cpu_ticks;
+    Ok([
+        t[libc::CPU_STATE_USER as usize],
+        t[libc::CPU_STATE_SYSTEM as usize],
+        t[libc::CPU_STATE_IDLE as usize],
+        t[libc::CPU_STATE_NICE as usize],
+    ])
+}
+
+/// The load averages over 1, 5 and 15 minutes.
+pub(crate) fn load_average() -> Option<[f64; 3]> {
+    let mut load = [0f64; 3];
+    // SAFETY: `load` holds the 3 values asked for.
+    let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    (n == 3).then_some(load)
+}
+
+/// Mach absolute time units to nanoseconds: `ri_user_time` and `ri_system_time` are in them
+/// (41.67 ns a unit on Apple Silicon, 1 ns on Intel).
+fn ticks_to_ns(ticks: u64) -> u64 {
+    static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+    // libc marks the timebase deprecated in favour of the mach2 crate; the call itself is fine.
+    #[allow(deprecated)]
+    let &(numer, denom) = TIMEBASE.get_or_init(|| {
+        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+        // SAFETY: `tb` is a valid structure to write to.
+        let rc = unsafe { libc::mach_timebase_info(&mut tb) };
+        if rc != 0 || tb.numer == 0 || tb.denom == 0 { (1, 1) } else { (u64::from(tb.numer), u64::from(tb.denom)) }
+    });
+    (u128::from(ticks) * u128::from(numer) / u128::from(denom)).min(u128::from(u64::MAX)) as u64
+}
+
 /// The footprint of `pid`, or `None` when it cannot be read: another user's process (EPERM), one
 /// that has gone (ESRCH), or a zombie, whose footprint is 0 and whose exit time is set.
 pub(crate) fn usage(pid: c_int) -> Option<Usage> {
@@ -139,7 +196,12 @@ pub(crate) fn usage(pid: c_int) -> Option<Usage> {
     if info.ri_proc_exit_abstime != 0 {
         return None;
     }
-    Some(Usage { footprint: info.ri_phys_footprint, start: info.ri_proc_start_abstime })
+    Some(Usage {
+        footprint: info.ri_phys_footprint,
+        start: info.ri_proc_start_abstime,
+        started_ns: ticks_to_ns(info.ri_proc_start_abstime),
+        cpu_ns: ticks_to_ns(info.ri_user_time.saturating_add(info.ri_system_time)),
+    })
 }
 
 /// Fills `pids` with every process id, reusing its allocation. The kernel silently cuts the

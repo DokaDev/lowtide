@@ -10,6 +10,7 @@ type Rgb = (u8, u8, u8);
 const FOREGROUND: Rgb = (248, 248, 242);
 const COMMENT: Rgb = (98, 114, 164);
 const CYAN: Rgb = (139, 233, 253);
+const PURPLE: Rgb = (189, 147, 249);
 const GREEN: Rgb = (80, 250, 123);
 const YELLOW: Rgb = (241, 250, 140);
 const RED: Rgb = (255, 85, 85);
@@ -55,6 +56,11 @@ impl Theme {
             Level::Critical => RED,
             Level::Unknown => COMMENT,
         })
+    }
+
+    /// The CPU line and its figures.
+    pub fn cpu(&self) -> Color {
+        self.color(PURPLE)
     }
 
     pub fn text(&self) -> Style {

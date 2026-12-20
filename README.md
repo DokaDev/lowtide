@@ -3,18 +3,22 @@
 Memory pressure of your Mac, in a terminal pane a few rows high.
 
 If you keep Activity Monitor open just to watch the Memory Pressure graph, lowtide puts that
-graph in a tmux pane instead, with the figures that explain it and the apps holding the most.
+graph in a tmux pane instead, with CPU use drawn over it, the figures that explain both, and
+the apps behind them.
 
 ```
-         ▂▇ ▂▇ ▂▇ ▂▇ ▂▇ ▂▇ │  62% warning           │  4.0G Google Chrome
-      ▃██▃██▃██▃██▃██▃██▃██ │ used  15.0G/18.0G      │  1.5G Slack
-     ███████████████████████ │ comp   6.0G swap   7.5G │  900M claude
+ 250% cargo         │ cpu  59%        │        ⢀⣀⠤⠔⠊⠉⠑⠢⣀ │  62% warning           │  7.3G claude
+  19% claude        │ usr  33 sys  26 │ ⠉⠒⠤⣀⣀⠤⠒⠉⠁       ⠈⠢ │ used  14.7G/18.0G      │  6.0G Google Chrome
+  11% Slack         │ load   7.3      │                  │ comp   5.6G swap   8.9G │  1.6G ChatGPT
 ```
 
-- **Pressure** is the kernel's own measure, and its colour is the kernel's own level: green,
-  yellow, red, as in Activity Monitor.
-- **used / comp / swap** follow Activity Monitor's Memory tab: used is app memory, wired and
-  compressed together; comp is what the compressor occupies; swap is swap in use.
+- **The graph** draws two lines in braille, 0 to 100 %: memory pressure in the colour of its
+  level (green, yellow, red, as in Activity Monitor), CPU in purple.
+- **Left:** CPU use of all cores together, user and system, the load average, and the apps
+  using the most CPU, in percent of one core as Activity Monitor shows it.
+- **Right:** memory pressure, then the figures of Activity Monitor's Memory tab: used (app
+  memory, wired and compressed together), comp (what the compressor occupies) and swap in
+  use; then the apps holding the most memory.
 - **Apps** add up the footprint of every process an app answers for, the figure of Activity
   Monitor's Memory column, so Chrome is one line and not thirty. What you start from a shell
   counts under the command you typed: a dev server under `next`, MCP servers under the
@@ -41,22 +45,22 @@ lowtide --once          # one line of text
 lowtide --tmux          # one line with tmux colours, for status-right
 ```
 
-Keys: `q` quits, `z` / `Z` zoom the graph out and back in (1, 10, 60 or 300 readings per
-column).
+Keys: `q` quits, `z` / `Z` zoom the graph out and back in. A character column of the graph
+holds two readings side by side, or 20, 120 or 600 when zoomed out.
 
 The layout follows the pane:
 
-| Rows | Figures                                                   | Apps (with `-n`) |
-|------|-----------------------------------------------------------|------------------|
-| 1    | pressure, swap                                            | 1                |
-| 2    | + compressed                                              | 2                |
-| 3    | + used                                                    | 3                |
-| 4    | swap shows its total                                      | up to 4          |
-| 5    | + the time a graph column stands for (`z` changes it)     | up to 5          |
-| 6, 7 | + cached files, wired                                     | up to 6, 7       |
+| Rows | Memory figures                                        | CPU figures               | Apps per side (with `-n`) |
+|------|-------------------------------------------------------|---------------------------|---------------------------|
+| 1    | pressure, swap                                        | cpu                       | 1                         |
+| 2    | + compressed                                          | + user and system         | 2                         |
+| 3    | + used                                                | + load (1 minute)         | 3                         |
+| 4    | swap shows its total                                  | load 1, 5, 15 min, cores  | up to 4                   |
+| 5    | + the time a graph column stands for (`z` changes it) |                           | up to 5                   |
+| 6, 7 | + cached files, wired                                 |                           | up to 6, 7                |
 
-Three apps are ranked unless `-n` asks for more. When the pane narrows the apps go first,
-then the graph.
+Three apps a side unless `-n` asks for more. When the pane narrows, the busiest apps go
+first, then the memory apps, the CPU figures and the graph.
 
 In tmux, a thin pane under your work:
 

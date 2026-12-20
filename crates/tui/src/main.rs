@@ -10,6 +10,7 @@ compile_error!("lowtide runs on macOS only");
 mod app;
 mod cli;
 mod format;
+mod graph;
 mod once;
 mod theme;
 mod ui;
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use lowtide_core::{AppSampler, SystemProbe, awake_or_asleep_secs};
+use lowtide_core::{AppSampler, CpuProbe, SystemProbe, awake_or_asleep_secs};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -37,6 +38,9 @@ const APPS_EVERY_MIN: Duration = Duration::from_secs(2);
 /// The longest `poll` sleeps, so a SIGTERM is seen soon even at a long interval.
 const POLL_MAX: Duration = Duration::from_millis(500);
 const DEFAULT_APPS: usize = 3;
+/// How long `--once` measures CPU use over, and the most it waits for a tick to pass.
+const ONCE_CPU_WINDOW: Duration = Duration::from_millis(500);
+const ONCE_CPU_MAX: Duration = Duration::from_millis(1500);
 
 fn main() -> ExitCode {
     let opts = match cli::parse(std::env::args().skip(1)) {
@@ -113,10 +117,23 @@ fn once(probe: &SystemProbe, format: OnceFormat, apps: usize) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let top = if apps > 0 { AppSampler::default().sample(apps) } else { Vec::new() };
+    // CPU use is a difference of two readings, so this waits a moment for the second.
+    let mut probe_cpu = CpuProbe::new();
+    let _ = probe_cpu.read();
+    let mut waited = Duration::ZERO;
+    let cpu = loop {
+        std::thread::sleep(ONCE_CPU_WINDOW);
+        waited += ONCE_CPU_WINDOW;
+        match probe_cpu.read() {
+            Ok(Some(c)) => break Some(c),
+            Ok(None) if waited < ONCE_CPU_MAX => continue,
+            _ => break None,
+        }
+    };
+    let top = if apps > 0 { AppSampler::default().sample(apps).memory } else { Vec::new() };
     let line = match format {
-        OnceFormat::Plain => once::plain(&reading, &top),
-        OnceFormat::Tmux => once::tmux(&reading, &top),
+        OnceFormat::Plain => once::plain(&reading, cpu.as_ref(), &top),
+        OnceFormat::Tmux => once::tmux(&reading, cpu.as_ref(), &top),
     };
     let _ = writeln!(io::stdout(), "{line}");
     ExitCode::SUCCESS
@@ -132,6 +149,7 @@ fn run(
     let app_count = opts.apps.unwrap_or(DEFAULT_APPS);
     let mut app = App::new(opts.interval, app_count);
     let mut sampler = AppSampler::default();
+    let mut cpu = CpuProbe::new();
     let apps_every = opts.interval.max(APPS_EVERY_MIN);
     let now = Instant::now();
     let (mut next_read, mut next_apps) = (now, now);
@@ -146,12 +164,12 @@ fn run(
                 app.record_missed(missed(clock - last, opts.interval));
             }
             last_read = Some(clock);
-            app.record(probe.read());
+            app.record(probe.read(), cpu.read());
             next_read = advance(next_read, now, opts.interval);
             dirty = true;
         }
         if app_count > 0 && now >= next_apps {
-            app.apps = sampler.sample(app_count);
+            app.rank(sampler.sample(app_count));
             next_apps = advance(next_apps, now, apps_every);
             dirty = true;
         }
