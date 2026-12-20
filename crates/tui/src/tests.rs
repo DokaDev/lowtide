@@ -1,11 +1,11 @@
-//! The screen at the pane sizes tide is made for.
+//! The screen at the pane sizes lowtide is made for.
 
 use std::time::Duration;
 
+use lowtide_core::{AppUsage, Level, Memory, Pressure, Reading};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tide_core::{AppUsage, Level, Memory, Pressure, Reading};
 
 use crate::app::{Action, App};
 use crate::theme::{Depth, Theme};

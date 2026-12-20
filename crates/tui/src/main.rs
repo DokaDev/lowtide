@@ -1,11 +1,11 @@
-//! tide: the memory pressure of your Mac, in a terminal pane a few rows high.
+//! lowtide: the memory pressure of your Mac, in a terminal pane a few rows high.
 //!
 //! One thread and no async runtime: the loop reads memory every interval, the apps every few
-//! seconds, draws only when something changed, and sleeps in `poll` in between. tide is for
+//! seconds, draws only when something changed, and sleeps in `poll` in between. lowtide is for
 //! Macs short of memory, so it keeps to a few MB and a fraction of a percent of one core.
 
 #[cfg(not(target_os = "macos"))]
-compile_error!("tide runs on macOS only");
+compile_error!("lowtide runs on macOS only");
 
 mod app;
 mod cli;
@@ -23,10 +23,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use lowtide_core::{AppSampler, SystemProbe, awake_or_asleep_secs};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
-use tide_core::{AppSampler, SystemProbe, awake_or_asleep_secs};
 
 use crate::app::{Action, App};
 use crate::cli::{OnceFormat, Options, Parsed};
@@ -203,5 +203,5 @@ fn missed_counts_whole_intervals_beyond_one() {
 }
 
 fn say(text: String) {
-    let _ = writeln!(io::stderr(), "tide: {text}");
+    let _ = writeln!(io::stderr(), "lowtide: {text}");
 }

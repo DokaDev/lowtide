@@ -2,8 +2,8 @@
 //! nearest xterm-256 colour elsewhere. Nothing paints a background, so the pane keeps the
 //! terminal's own.
 
+use lowtide_core::Level;
 use ratatui::style::{Color, Modifier, Style};
-use tide_core::Level;
 
 type Rgb = (u8, u8, u8);
 
@@ -47,7 +47,7 @@ impl Theme {
         }
     }
 
-    /// The colour of a pressure level: green, yellow, red, and grey for a level tide does not know.
+    /// The colour of a pressure level: green, yellow, red, and grey for a level lowtide does not know.
     pub fn level(&self, level: Level) -> Color {
         self.color(match level {
             Level::Normal => GREEN,

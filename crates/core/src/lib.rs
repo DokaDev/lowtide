@@ -1,8 +1,8 @@
-//! tide-core: the memory pressure of a Mac, its memory figures and the apps holding the most,
+//! lowtide-core: the memory pressure of a Mac, its memory figures and the apps holding the most,
 //! read from the kernel without root. No terminal code lives here.
 
 #[cfg(not(target_os = "macos"))]
-compile_error!("tide reads macOS kernel interfaces and runs on macOS only");
+compile_error!("lowtide reads macOS kernel interfaces and runs on macOS only");
 
 pub mod apps;
 pub mod history;

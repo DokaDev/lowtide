@@ -1,6 +1,6 @@
 [package]
-name = "tide-core"
-description = "The UI-free core of tide: memory pressure, memory use and the apps holding it, on macOS"
+name = "lowtide-core"
+description = "The UI-free core of lowtide: memory pressure, memory use and the apps holding it, on macOS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 //! `--once` and `--tmux`: one line, for scripts and tmux's status bar.
 
-use tide_core::{AppUsage, Level, Reading};
+use lowtide_core::{AppUsage, Level, Reading};
 
 use crate::format;
 
@@ -44,7 +44,7 @@ pub fn tmux(r: &Reading, apps: &[AppUsage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tide_core::{Memory, Pressure};
+    use lowtide_core::{Memory, Pressure};
 
     fn reading() -> Reading {
         Reading {

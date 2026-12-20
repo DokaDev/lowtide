@@ -9,7 +9,7 @@ use crate::mac;
 /// Activity Monitor's pressure graph. Ordered from calm to worst.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
-    /// A value tide does not know: drawn neutral rather than guessed.
+    /// A value lowtide does not know: drawn neutral rather than guessed.
     #[default]
     Unknown,
     Normal,

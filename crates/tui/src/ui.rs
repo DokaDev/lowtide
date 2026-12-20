@@ -2,12 +2,12 @@
 //! Built for a pane 1 to 7 rows high; every row added shows more. When the pane narrows the
 //! apps go first, then the graph; the pressure figure stays to the last.
 
+use lowtide_core::AppUsage;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, RenderDirection, Sparkline, SparklineBar};
-use tide_core::AppUsage;
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::App;
@@ -84,7 +84,7 @@ fn separator<'a>(theme: &Theme, height: u16) -> Paragraph<'a> {
 pub fn stats_lines<'a>(app: &App, theme: &Theme, height: u16) -> Vec<Line<'a>> {
     let Some(reading) = app.reading else {
         let text = match &app.error {
-            Some(e) => Line::styled(format!("tide: {e}"), theme.error()),
+            Some(e) => Line::styled(format!("lowtide: {e}"), theme.error()),
             None => Line::styled("reading…", theme.dim()),
         };
         return vec![text];

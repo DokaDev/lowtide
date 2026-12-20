@@ -1,5 +1,5 @@
 [package]
-name = "tide"
+name = "lowtide"
 description = "Memory pressure of your Mac, in a terminal pane a few rows high"
 version.workspace = true
 edition.workspace = true
@@ -10,11 +10,11 @@ categories.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "tide"
+name = "lowtide"
 path = "src/main.rs"
 
 [dependencies]
-tide-core.workspace = true
+lowtide-core.workspace = true
 ratatui.workspace = true
 signal-hook.workspace = true
 unicode-width.workspace = true

@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 pub const USAGE: &str = "\
-tide: memory pressure of your Mac, in a terminal pane a few rows high
+lowtide: memory pressure of your Mac, in a terminal pane a few rows high
 
-Usage: tide [options]
+Usage: lowtide [options]
 
 Options:
   -i, --interval <secs>  how often to read memory, 0.25 to 10 (default 1)
@@ -59,7 +59,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
         }
         match flag.as_str() {
             "-h" | "--help" => return Parsed::Exit(USAGE.to_owned()),
-            "-V" | "--version" => return Parsed::Exit(format!("tide {}", env!("CARGO_PKG_VERSION"))),
+            "-V" | "--version" => return Parsed::Exit(format!("lowtide {}", env!("CARGO_PKG_VERSION"))),
             "-i" | "--interval" => {
                 let v = match value("--interval") {
                     Ok(v) => v,

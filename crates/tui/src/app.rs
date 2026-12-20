@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
+use lowtide_core::{AppUsage, History, Reading};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tide_core::{AppUsage, History, Reading};
 
 /// Readings folded into one graph column, per zoom step.
 pub const ZOOMS: [usize; 4] = [1, 10, 60, 300];

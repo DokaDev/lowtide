@@ -14,11 +14,11 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates (dependency direction: tui → core; core knows no terminal crate).
-tide-core = { path = "crates/core" }
+lowtide-core = { path = "crates/core" }
 
 libc = "0.2.180"
 # crossterm comes through ratatui's re-export (`ratatui::crossterm`), so the two can never differ.
-# SIGTERM and SIGHUP as flags, so the terminal is put back before tide goes. Already in the tree
+# SIGTERM and SIGHUP as flags, so the terminal is put back before lowtide goes. Already in the tree
 # through crossterm.
 signal-hook = "0.3"
 # Display width of app names (CJK names take two columns). Already in the tree through ratatui.

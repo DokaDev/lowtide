@@ -76,7 +76,7 @@ pub(crate) fn swap_usage() -> io::Result<(u64, u64)> {
     Ok((usage.xsu_used, usage.xsu_total))
 }
 
-/// The page counts of `host_statistics64(HOST_VM_INFO64)` that tide uses.
+/// The page counts of `host_statistics64(HOST_VM_INFO64)` that lowtide uses.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RawPages {
     pub internal: u32,
@@ -110,10 +110,10 @@ pub(crate) fn vm_pages() -> io::Result<RawPages> {
     }
     if count < VM_INFO64_REV1_COUNT {
         return Err(io::Error::other(format!(
-            "host_statistics64 gave {count} ints, tide needs {VM_INFO64_REV1_COUNT}"
+            "host_statistics64 gave {count} ints, lowtide needs {VM_INFO64_REV1_COUNT}"
         )));
     }
-    // SAFETY: zeroed integers are valid, and the kernel overwrote the fields tide reads.
+    // SAFETY: zeroed integers are valid, and the kernel overwrote the fields lowtide reads.
     let stats = unsafe { stats.assume_init() };
     // The structure is packed(8); copy each field out rather than borrow it.
     Ok(RawPages {
@@ -235,7 +235,7 @@ type ResponsibleFn = unsafe extern "C" fn(c_int) -> c_int;
 
 /// `responsibility_get_pid_responsible_for_pid`: which app answers for a process (Chrome for its
 /// renderers, the terminal for a shell). It is private API with no header, so it is looked up at
-/// run time and tide works without it.
+/// run time and lowtide works without it.
 fn responsible_fn() -> Option<ResponsibleFn> {
     static FN: OnceLock<Option<ResponsibleFn>> = OnceLock::new();
     *FN.get_or_init(|| {
