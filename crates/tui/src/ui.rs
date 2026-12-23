@@ -5,7 +5,7 @@
 
 use lowtide_core::{AppUsage, Chip, Cpu, Small, Tier};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -33,10 +33,12 @@ enum Part {
     MemApps,
 }
 
-pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
+/// Gives back where the graph is, empty when it is not shown.
+pub fn render(frame: &mut Frame, app: &App, theme: &Theme) -> Rect {
     let area = frame.area();
+    let mut graph = Rect::default();
     if area.is_empty() {
-        return;
+        return graph;
     }
     let rows = usize::from(area.height);
     let shown = app.app_count.min(rows);
@@ -87,11 +89,15 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
         match part {
             Part::CpuApps => frame.render_widget(Paragraph::new(cpu_apps.clone()), cell),
             Part::CpuStats => frame.render_widget(Paragraph::new(cpu_stats.clone()), cell),
-            Part::Graph => frame.render_widget(LineGraph { app, theme }, cell),
+            Part::Graph => {
+                graph = cell;
+                frame.render_widget(LineGraph { app, theme }, cell);
+            }
             Part::MemStats => frame.render_widget(Paragraph::new(mem_stats.clone()), cell),
             Part::MemApps => frame.render_widget(Paragraph::new(mem_apps.clone()), cell),
         }
     }
+    graph
 }
 
 fn width_of(lines: &[Line<'_>]) -> u16 {
@@ -134,13 +140,7 @@ fn cpu_figure_lines<'a>(cpu: &Cpu, chip: Chip, second: Second, theme: &Theme, he
         let label = Style::new().fg(theme.gpu());
         vec![Span::styled("gpu ", label), Span::styled(format!("{:>3}%", percent.get()), drawn(label, Second::Gpu))]
     });
-    let ane = chip.ane.map(|tenths| match tenths.get() {
-        0 => vec![Span::styled("ane    0W", theme.dim())],
-        n => {
-            let watts = format!("{:>4}W", format!("{}.{}", n / 10, n % 10));
-            vec![Span::styled(format!("ane {watts}"), Style::new().fg(theme.ane()))]
-        }
-    });
+    let ane = chip.ane.map(|n| vec![Span::styled(format!("ane {:>5}", watts(n)), theme.ane_figure(n))]);
     let load1 =
         Line::from(vec![Span::styled("load ", label), Span::styled(format!("{:>5.1}", cpu.load[0]), theme.text())]);
     let load = Line::from(vec![
@@ -168,8 +168,16 @@ fn cpu_figure_lines<'a>(cpu: &Cpu, chip: Chip, second: Second, theme: &Theme, he
     lines
 }
 
+/// Tenths of a watt as `1.3W`, and `0W` at rest.
+pub fn watts(tenths: Small) -> String {
+    match tenths.get() {
+        0 => "0W".to_owned(),
+        n => format!("{}.{}W", n / 10, n % 10),
+    }
+}
+
 /// The figures of one line, a space between them.
-fn join<'a>(figures: impl IntoIterator<Item = Vec<Span<'a>>>) -> Line<'a> {
+pub fn join<'a>(figures: impl IntoIterator<Item = Vec<Span<'a>>>) -> Line<'a> {
     let mut spans = Vec::new();
     for figure in figures {
         if !spans.is_empty() {

@@ -54,13 +54,22 @@ cargo install --locked --path crates/tui
 lowtide                 # the screen; give it a pane 1 to 7 rows high
 lowtide -n 5            # rank 5 apps
 lowtide -i 2            # read every 2 seconds
+lowtide --no-mouse      # leave the mouse to the terminal
 lowtide --once          # one line of text
 lowtide --tmux          # one line with tmux colours, for status-right
 ```
 
 Keys: `q` quits, `z` / `Z` zoom the graph out and back in, `g` draws the GPU in place of the CPU
-and back. A character column of the graph holds two readings side by side, or 20, 120 or 600 when
-zoomed out, and then shows the highest.
+and back, `m` turns the mouse off and on. A character column of the graph holds two readings side
+by side, or 20, 120 or 600 when zoomed out, and then shows the highest.
+
+Point at the graph with the mouse for the figures at that moment, and how long ago it was; zoomed
+out they are the highest in that column, marked `max`. They go when the pointer leaves the graph or
+rests for 5 seconds. While lowtide listens to the mouse, dragging selects no text in its pane (many
+terminals still select with Shift or Option held; which key differs), and in tmux a drag or a right
+click there does not open copy mode or the menu. `m` turns that off and on, `--no-mouse` starts
+with it off. The wheel does nothing in lowtide, with or without it. In tmux, `set -g mouse on` lets
+you point at lowtide from another pane; without it, lowtide's pane has to be the active one.
 
 The layout follows the pane:
 

@@ -15,5 +15,8 @@ pub use apps::{AppSampler, AppUsage, Ranking};
 pub use chip::{Chip, ChipProbe};
 pub use cpu::{Cpu, CpuProbe, TIERS, Tier};
 pub use history::{History, Sample, Small};
-pub use mac::{Input, alarm_on, awake_or_asleep_secs, end_if_spinning, resized, take_resizes_from, wait_for_input};
+pub use mac::{
+    Input, alarm_on, awake_or_asleep_secs, drop_input, end_if_spinning, end_sequence, last_words, read_without_waiting,
+    resized, take_resizes_from, wait_for_input,
+};
 pub use memory::{Level, Memory, Pressure, Reading, SystemProbe};

@@ -13,10 +13,13 @@ Options:
                          (default 3 a side; none with --once)
       --once             print one line and exit, for scripts and status bars
       --tmux             like --once, with tmux colour codes, for `status-right`
+      --no-mouse         leave the mouse to the terminal: no figures under the
+                         pointer (`m` switches it while lowtide runs)
   -h, --help             print this help
   -V, --version          print the version
 
-Keys: q quit · z zoom the graph out and back · g graph the GPU or the CPU";
+Keys: q quit · z zoom the graph out and back · g graph the GPU or the CPU
+      m figures under the mouse pointer on and off";
 
 /// What `--version` adds in a demo build, so that nobody takes it for the real one.
 const DEMO: &str = if cfg!(feature = "demo") { " (demo: simulated Mac)" } else { "" };
@@ -27,6 +30,8 @@ pub struct Options {
     /// Apps to rank; unset, 3 on screen and none for `--once`.
     pub apps: Option<usize>,
     pub once: Option<OnceFormat>,
+    /// Follow the pointer over the graph.
+    pub mouse: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +42,7 @@ pub enum OnceFormat {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { interval: Duration::from_secs(1), apps: None, once: None }
+        Self { interval: Duration::from_secs(1), apps: None, once: None, mouse: true }
     }
 }
 
@@ -58,7 +63,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
             _ => (arg.clone(), None),
         };
         let mut value = |name: &str| inline.clone().or_else(|| args.next()).ok_or(format!("{name} needs a value"));
-        if inline.is_some() && matches!(flag.as_str(), "--help" | "--version" | "--once" | "--tmux") {
+        if inline.is_some() && matches!(flag.as_str(), "--help" | "--version" | "--once" | "--tmux" | "--no-mouse") {
             return Parsed::Fail(format!("{flag} takes no value"));
         }
         match flag.as_str() {
@@ -85,6 +90,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
                 }
             }
             "--once" => opts.once = Some(OnceFormat::Plain),
+            "--no-mouse" => opts.mouse = false,
             "--tmux" => opts.once = Some(OnceFormat::Tmux),
             _ => return Parsed::Fail(format!("unknown option {arg:?}")),
         }
@@ -103,6 +109,7 @@ mod tests {
     #[test]
     fn defaults() {
         assert_eq!(p(&[]), Parsed::Run(Options::default()));
+        assert_eq!(p(&["--no-mouse"]), Parsed::Run(Options { mouse: false, ..Options::default() }));
     }
 
     #[test]
@@ -120,6 +127,7 @@ mod tests {
         assert!(matches!(p(&["-n", "21"]), Parsed::Fail(_)));
         assert!(matches!(p(&["--nope"]), Parsed::Fail(_)));
         assert!(matches!(p(&["-h"]), Parsed::Exit(_)));
+        assert!(matches!(p(&["--no-mouse=1"]), Parsed::Fail(_)));
         assert!(matches!(p(&["--once=tmux"]), Parsed::Fail(_)));
         assert!(matches!(p(&["--interval="]), Parsed::Fail(_)));
         assert!(matches!(p(&["-i", "NaN"]), Parsed::Fail(_)));

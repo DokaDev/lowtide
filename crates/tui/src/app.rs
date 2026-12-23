@@ -1,9 +1,10 @@
 //! What the screen shows, and what keys do to it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lowtide_core::{AppUsage, Chip, Cpu, History, Ranking, Reading, Sample, Small};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 /// Readings folded into one braille dot column of the graph, per zoom step; a character
 /// column holds two.
@@ -12,6 +13,10 @@ pub const ZOOMS: [usize; 4] = [1, 10, 60, 300];
 /// Enough readings for a graph 240 characters (480 dots) wide at the farthest zoom, allocated
 /// once.
 const HISTORY_DOTS: usize = 480;
+
+/// How long the figures under the pointer stay when it does not move. It may be over another pane
+/// by then: tmux does not say when it leaves.
+const POINTER_RESTS: Duration = Duration::from_secs(5);
 
 /// What the second line of the graph is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,12 +38,20 @@ pub struct App {
     pub app_count: usize,
     pub zoom: usize,
     pub second: Second,
+    /// Where the graph was drawn last.
+    pub graph: Rect,
+    /// Whether the terminal is to send what the mouse does.
+    pub mouse: bool,
+    /// The column of the pointer while it is on the graph, and when it last moved.
+    pointer: Option<(u16, Instant)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     None,
     Redraw,
+    /// `mouse` has changed.
+    Mouse,
     Quit,
 }
 
@@ -56,6 +69,9 @@ impl App {
             app_count,
             zoom: 0,
             second: Second::Cpu,
+            graph: Rect::default(),
+            mouse: true,
+            pointer: None,
         }
     }
 
@@ -104,6 +120,32 @@ impl App {
         ZOOMS[self.zoom]
     }
 
+    pub fn pointed(&self) -> Option<u16> {
+        self.pointer.map(|(x, _)| x)
+    }
+
+    /// Follows the pointer. Only another column is worth drawing. Clicks and the wheel do nothing.
+    pub fn mouse(&mut self, event: MouseEvent, now: Instant) -> Action {
+        // What was on its way when the mouse was turned off.
+        if !self.mouse || !matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
+            return Action::None;
+        }
+        let before = self.pointed();
+        let on_graph = self.graph.contains((event.column, event.row).into());
+        self.pointer = on_graph.then_some((event.column, now));
+        if self.pointed() == before { Action::None } else { Action::Redraw }
+    }
+
+    /// Takes the pointer off the graph: `true` when it was there.
+    pub fn forget_pointer(&mut self) -> bool {
+        self.pointer.take().is_some()
+    }
+
+    /// The same once it has not moved for a while.
+    pub fn forget_resting_pointer(&mut self, now: Instant) -> bool {
+        self.pointer.is_some_and(|(_, moved)| now.duration_since(moved) >= POINTER_RESTS) && self.forget_pointer()
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Action {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
@@ -115,6 +157,11 @@ impl App {
             KeyCode::Char('Z') => {
                 self.zoom = (self.zoom + ZOOMS.len() - 1) % ZOOMS.len();
                 Action::Redraw
+            }
+            KeyCode::Char('m') => {
+                self.mouse = !self.mouse;
+                self.forget_pointer();
+                Action::Mouse
             }
             KeyCode::Char('g') => {
                 self.second = match self.second {

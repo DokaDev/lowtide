@@ -1,11 +1,11 @@
 //! The screen at the pane sizes lowtide is made for.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lowtide_core::{AppUsage, Chip, Cpu, Level, Memory, Pressure, Reading, Sample, Small, Tier};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::app::{Action, App, Second};
 use crate::theme::{Depth, Theme};
@@ -59,7 +59,11 @@ fn app() -> App {
 fn screen(app: &App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let theme = Theme::new(Depth::TrueColor);
-    terminal.draw(|f| ui::render(f, app, &theme)).unwrap();
+    terminal
+        .draw(|f| {
+            ui::render(f, app, &theme);
+        })
+        .unwrap();
     let buf = terminal.backend().buffer().clone();
     (0..height)
         .map(|y| (0..width).map(|x| buf[(x, y)].symbol().to_owned()).collect::<String>().trim_end().to_owned())
@@ -374,4 +378,61 @@ fn the_neural_engine_has_a_line_only_while_it_draws_power() {
     // Half of 8 W is where the other two are, and its colour wins there.
     assert_eq!(sky(Some(40)), [false, true, false]);
     assert_eq!(sky(Some(200)), [true, false, false]);
+}
+
+#[test]
+fn the_pointer_is_followed_on_the_graph_alone_and_forgotten_at_rest() {
+    let mut a = app();
+    a.graph = ratatui::layout::Rect::new(10, 0, 20, 3);
+    let start = Instant::now();
+    let event = |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+    let moved = |x, y| event(MouseEventKind::Moved, x, y);
+    // The columns at both ends, and those beside them.
+    for (x, on) in [(9, None), (10, Some(10)), (29, Some(29)), (30, None)] {
+        a.mouse(moved(x, 1), start);
+        assert_eq!(a.pointed(), on, "{x}");
+    }
+    assert_eq!(a.mouse(moved(15, 1), start), Action::Redraw);
+    assert_eq!(a.mouse(moved(15, 2), start), Action::None, "the same column");
+    assert_eq!(a.mouse(moved(15, 3), start), Action::Redraw, "below the graph");
+    // Neither a click nor the wheel points at anything.
+    for kind in
+        [MouseEventKind::ScrollUp, MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)]
+    {
+        assert_eq!((a.mouse(event(kind, 15, 1), start), a.pointed()), (Action::None, None));
+    }
+
+    a.mouse(moved(15, 1), start);
+    a.mouse(moved(15, 1), start + Duration::from_secs(4));
+    assert!(!a.forget_resting_pointer(start + Duration::from_secs(8)));
+    assert!(a.forget_resting_pointer(start + Duration::from_secs(9)));
+    assert!(!a.forget_resting_pointer(start + Duration::from_secs(9)) && a.pointed().is_none());
+
+    a.mouse(moved(15, 1), start);
+    let m = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
+    assert_eq!((a.key(m), a.mouse, a.pointed()), (Action::Mouse, false, None));
+    assert_eq!((a.mouse(moved(15, 1), start), a.pointed()), (Action::None, None));
+    assert_eq!((a.key(m), a.mouse), (Action::Mouse, true));
+}
+
+#[test]
+fn the_graph_is_where_render_says() {
+    let theme = Theme::new(Depth::TrueColor);
+    let mut a = app();
+    for (width, shown) in [(140, true), (60, true), (20, false)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+        let mut graph = a.graph;
+        terminal.draw(|f| graph = ui::render(f, &a, &theme)).unwrap();
+        assert_eq!(!graph.is_empty(), shown, "{width}");
+        a.graph = graph;
+        let last = graph.right().saturating_sub(1);
+        a.mouse(
+            MouseEvent { kind: MouseEventKind::Moved, column: last, row: 1, modifiers: KeyModifiers::NONE },
+            Instant::now(),
+        );
+        let rows = screen(&a, width, 3);
+        // In words, or without them where the graph is narrow.
+        let figures = ["mem 62% cpu 87%", " 62% 87%"];
+        assert_eq!(rows.iter().any(|r| figures.iter().any(|f| r.contains(f))), shown, "{rows:#?}");
+    }
 }

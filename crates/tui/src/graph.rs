@@ -10,6 +10,7 @@ use ratatui::style::Color;
 use ratatui::widgets::Widget;
 
 use crate::app::{App, Second};
+use crate::hover;
 use crate::theme::Theme;
 
 /// Braille dot bits by (column, row) within a cell, rows top to bottom.
@@ -141,6 +142,7 @@ impl Widget for LineGraph<'_> {
                 c.set_char(symbol).set_fg(colour);
             }
         }
+        hover::render(self.app, self.theme, area, buf);
     }
 }
 

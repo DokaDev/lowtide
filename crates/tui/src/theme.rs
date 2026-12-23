@@ -2,7 +2,7 @@
 //! nearest xterm-256 colour elsewhere. Nothing paints a background, so the pane keeps the
 //! terminal's own.
 
-use lowtide_core::Level;
+use lowtide_core::{Level, Small};
 use ratatui::style::{Color, Modifier, Style};
 
 type Rgb = (u8, u8, u8);
@@ -74,6 +74,11 @@ impl Theme {
     /// The line of the Neural Engine and its figure.
     pub fn ane(&self) -> Color {
         self.color(SKY)
+    }
+
+    /// Its figure is grey at rest.
+    pub fn ane_figure(&self, tenths: Small) -> Style {
+        if tenths.get() == 0 { self.dim() } else { Style::new().fg(self.ane()) }
     }
 
     pub fn text(&self) -> Style {
