@@ -1,8 +1,15 @@
 //! What the parts of the chip other than its cores do: how busy the GPU is, and the power the
 //! Neural Engine (ANE) draws. macOS has no figure for how busy the Neural Engine is.
 
+use std::thread;
+use std::time::Duration;
+
 use crate::history::Small;
 use crate::mac;
+
+/// The driver counts how busy the GPU was from one reading to the next, whoever takes them, and
+/// says 0 when they are less than about 6 ms apart. This is long enough for a figure.
+const GPU_WINDOW: Duration = Duration::from_millis(15);
 
 /// One reading. A part that cannot be read is `None`, which is not the same as one at rest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,13 +31,14 @@ fn tenths_of_watt(nanojoules: u64, nanoseconds: u64) -> Small {
 pub struct ChipProbe {
     gpus: mac::Gpus,
     ane: Option<mac::AneEnergy>,
+    gpu_was_busy: bool,
     /// The time, not counting sleep, and the energy at the last reading.
     before: Option<(u64, u64)>,
 }
 
 impl ChipProbe {
     pub fn new() -> Self {
-        Self { gpus: mac::Gpus::open(), ane: mac::AneEnergy::open(), before: None }
+        Self { gpus: mac::Gpus::open(), ane: mac::AneEnergy::open(), gpu_was_busy: false, before: None }
     }
 
     pub fn read(&mut self) -> Chip {
@@ -40,7 +48,14 @@ impl ChipProbe {
             Some(tenths_of_watt(e1.checked_sub(e0)?, passed))
         });
         self.before = after;
-        Chip { gpu: self.gpus.busy().map(Small::new), ane }
+        let mut gpu = self.gpus.busy();
+        if self.gpu_was_busy && gpu == Some(0) {
+            // At rest now, or another program has just read it.
+            thread::sleep(GPU_WINDOW);
+            gpu = self.gpus.busy();
+        }
+        self.gpu_was_busy = gpu.is_some_and(|percent| percent > 0);
+        Chip { gpu: gpu.map(Small::new), ane }
     }
 }
 
