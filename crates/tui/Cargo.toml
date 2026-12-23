@@ -13,6 +13,11 @@ publish.workspace = true
 name = "lowtide"
 path = "src/main.rs"
 
+[features]
+# lowtide on a simulated Mac (`demo`), for recordings. Never shipped: the release checks its binary
+# for it.
+demo = []
+
 [dependencies]
 lowtide-core.workspace = true
 ratatui.workspace = true

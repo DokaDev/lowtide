@@ -1,0 +1,96 @@
+name: Demo
+
+# The README's pictures (docs/demo): builds the demo build of lowtide (a simulated Mac, never
+# shipped), records every tape with VHS and uploads the GIF and the stills as the `demo`
+# artifact. A tape that no longer matches lowtide's screens fails the run: its Wait times out.
+# It runs
+#   - when a pull request changes the recordings, the screens they show or this pipeline, so a
+#     broken tape shows up before a release;
+#   - by hand (Actions → Demo → Run workflow), to look at the recordings of a branch; with
+#     `publish` they are put on GitHub Pages too (from main: the README shows them);
+#   - from release.yml after a release is published, with `publish`: the pictures on Pages are
+#     those of the release people can install.
+#
+# A macOS runner records: lowtide builds on macOS only, its demo too.
+on:
+  pull_request:
+    paths:
+      - docs/demo/**
+      - crates/tui/src/**
+      - .github/workflows/demo.yml
+      - .github/scripts/demo-tools.sh
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Put the recordings on GitHub Pages (from main or a release tag)
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  render:
+    name: render the recordings
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p lowtide --features demo
+      - name: VHS, ffmpeg, ttyd and the font
+        run: bash .github/scripts/demo-tools.sh
+      - name: Render
+        env:
+          LOWTIDE_DEMO_BIN: target/release/lowtide
+        run: bash docs/demo/render.sh demo-out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: demo
+          path: demo-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  # The site is nothing but the recordings, under demo/:
+  # https://dokadev.github.io/lowtide/demo/hero.gif and the others. It needs Pages set to deploy
+  # from GitHub Actions, and the `github-pages` environment to allow main and tags `v*`.
+  pages:
+    name: publish on GitHub Pages
+    needs: render
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}demo/hero.gif
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo
+          path: site/demo
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
