@@ -13,5 +13,5 @@ pub mod memory;
 pub use apps::{AppSampler, AppUsage, Ranking};
 pub use cpu::{Cpu, CpuProbe};
 pub use history::{History, Sample};
-pub use mac::awake_or_asleep_secs;
+pub use mac::{Input, alarm_on, awake_or_asleep_secs, end_if_spinning, resized, take_resizes_from, wait_for_input};
 pub use memory::{Level, Memory, Pressure, Reading, SystemProbe};
