@@ -11,7 +11,7 @@ pre { white-space: pre-wrap; background: #f6f6f6; padding: 1em; }
 <body>
 <h1>Third-party notices</h1>
 <p>lowtide is built from the Rust crates listed below. Their licenses follow, each with the
-crates it covers.</p>
+crates it covers, and after them that of code taken from another project.</p>
 <h2>Overview</h2>
 <ul>
 {{#each overview}}
@@ -29,5 +29,30 @@ crates it covers.</p>
 </ul>
 <pre>{{text}}</pre>
 {{/each}}
+<h2>Code from other projects</h2>
+<p>Not a crate, so not in the list above: the ids of the Neural Engine's energy counters
+(<code>crates/core/src/mac/clpc.rs</code>) are from
+<a href="https://github.com/vladkens/macmon">macmon</a>, under the MIT License.</p>
+<pre>MIT License
+
+Copyright (c) 2024 vladkens
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</pre>
 </body>
 </html>

@@ -1,16 +1,50 @@
 //! The readings of the last hours, for the graph.
 
 use std::collections::VecDeque;
+use std::fmt;
+use std::num::NonZeroU8;
 
+use crate::cpu::TIERS;
 use crate::memory::{Level, Pressure};
 
-/// One reading of what the graph draws; either part may be missing.
+/// A figure from 0 to 254. One that may be missing (`Option<Small>`) still takes a single byte,
+/// and a missing one is less than any other.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Small(NonZeroU8);
+
+impl Small {
+    /// Anything above 254 becomes 254.
+    pub fn new(n: u8) -> Self {
+        Self(NonZeroU8::MIN.saturating_add(n))
+    }
+
+    pub fn get(self) -> u8 {
+        self.0.get() - 1
+    }
+}
+
+impl fmt::Debug for Small {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// One reading of everything that has a history; any part may be missing, which is not the same as
+/// 0. lowtide keeps many of them, so they are small.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sample {
     pub pressure: Option<Pressure>,
     /// Share of all cores busy, 0 to 100.
-    pub cpu: Option<u8>,
+    pub cpu: Option<Small>,
+    /// The same for each tier of cores, in the order of [`crate::Cpu::tiers`].
+    pub tiers: [Option<Small>; TIERS],
+    /// Percent of the time the GPU was busy.
+    pub gpu: Option<Small>,
+    /// Power of the Neural Engine in tenths of a watt.
+    pub ane: Option<Small>,
 }
+
+const _: () = assert!(size_of::<Sample>() == 8);
 
 impl Sample {
     /// Folds `other` in: the higher of each value and the worse level, so a short spike
@@ -20,11 +54,13 @@ impl Sample {
             (Some(a), Some(b)) => Some(Pressure { percent: a.percent.max(b.percent), level: a.level.max(b.level) }),
             (a, b) => a.or(b),
         };
-        let cpu = match (self.cpu, other.cpu) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        Sample { pressure, cpu }
+        Sample {
+            pressure,
+            cpu: self.cpu.max(other.cpu),
+            tiers: std::array::from_fn(|i| self.tiers[i].max(other.tiers[i])),
+            gpu: self.gpu.max(other.gpu),
+            ane: self.ane.max(other.ane),
+        }
     }
 }
 
@@ -85,7 +121,7 @@ mod tests {
     use super::*;
 
     fn p(percent: u8, level: Level) -> Sample {
-        Sample { pressure: Some(Pressure { percent, level }), cpu: None }
+        Sample { pressure: Some(Pressure { percent, level }), ..Sample::default() }
     }
 
     fn pct(c: Option<Sample>) -> Option<u8> {
@@ -107,18 +143,34 @@ mod tests {
     #[test]
     fn columns_fold_to_the_peak_and_worst_level() {
         let mut h = History::new(10);
-        h.push(Sample { cpu: Some(90), ..p(10, Level::Normal) });
+        h.push(Sample { cpu: Some(Small::new(90)), ..p(10, Level::Normal) });
         h.push(p(80, Level::Warning));
-        h.push(Sample { cpu: Some(5), ..p(30, Level::Normal) });
-        h.push(Sample { cpu: Some(20), ..p(20, Level::Normal) });
+        h.push(Sample { cpu: Some(Small::new(5)), ..p(30, Level::Normal) });
+        h.push(Sample { cpu: Some(Small::new(20)), ..p(20, Level::Normal) });
         let cols: Vec<_> = h.columns(2, 5).collect();
         assert_eq!(
             cols,
             [
-                Some(Sample { cpu: Some(20), ..p(30, Level::Normal) }),
-                Some(Sample { cpu: Some(90), ..p(80, Level::Warning) })
+                Some(Sample { cpu: Some(Small::new(20)), ..p(30, Level::Normal) }),
+                Some(Sample { cpu: Some(Small::new(90)), ..p(80, Level::Warning) })
             ]
         );
+    }
+
+    #[test]
+    fn a_missing_figure_is_not_a_zero() {
+        assert_eq!([0, 1, 100, 254, 255].map(|n| Small::new(n).get()), [0, 1, 100, 254, 254]);
+        assert_ne!(Some(Small::new(0)), None);
+        let of = |n| Some(Small::new(n));
+        let mut h = History::new(10);
+        h.push(Sample { tiers: [of(9), of(70), None], gpu: of(40), ane: of(0), ..Sample::default() });
+        h.push(Sample { tiers: [of(30), None, None], gpu: None, ane: of(13), ..Sample::default() });
+        h.push(Sample { ane: of(0), ..Sample::default() });
+        h.push(Sample::default());
+        let cols: Vec<_> = h.columns(2, 5).flatten().collect();
+        // Nothing but a rest and a gap: a rest. The peak of each figure on its own.
+        assert_eq!(cols[0], Sample { ane: of(0), ..Sample::default() });
+        assert_eq!(cols[1], Sample { tiers: [of(30), of(70), None], gpu: of(40), ane: of(13), ..Sample::default() });
     }
 
     #[test]

@@ -1,11 +1,14 @@
-//! The only place that talks to the kernel: sysctl, the Mach host statistics and libproc, and
-//! waiting for the terminal and signals.
+//! The only place that talks to the kernel: sysctl, the Mach host statistics and libproc, IOKit
+//! and IOReport (in [`iokit`]), and waiting for the terminal and signals.
 //!
 //! Of the Mac it only reads; what it sets are this process's own signal handlers and alarm. Each
 //! call is a thin, safe wrapper that turns a failure into `None` or an `io::Error`, so nothing
 //! else touches `unsafe`.
 
 #![allow(unsafe_code)]
+
+mod clpc;
+mod iokit;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
@@ -15,6 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub(crate) use self::iokit::{AneEnergy, Gpus, core_types};
 use crate::apps::Usage;
 
 /// Reads a sysctl into a plain value of exactly its size.
@@ -61,6 +65,22 @@ pub(crate) fn sysctl_uint(name: &CStr) -> io::Result<u64> {
         4 | 8 => Ok(value),
         _ => Err(io::Error::other(format!("sysctl {name:?} is {len} bytes"))),
     }
+}
+
+/// A text sysctl, of up to 127 bytes.
+pub(crate) fn sysctl_string(name: &CStr) -> io::Result<String> {
+    let mut text = [0u8; 128];
+    // The last byte stays 0.
+    let mut len = text.len() - 1;
+    // SAFETY: `text` is writable for `len` bytes, and the kernel writes at most `len`.
+    let rc = unsafe {
+        libc::sysctlbyname(name.as_ptr(), text.as_mut_ptr().cast::<c_void>(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let text = CStr::from_bytes_until_nul(&text).map_err(io::Error::other)?;
+    Ok(text.to_string_lossy().into_owned())
 }
 
 /// Seconds since an arbitrary point, counting time the Mac spent asleep. (`Instant` on macOS
@@ -111,14 +131,91 @@ fn mask(how: c_int, signal: c_int) -> io::Result<()> {
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-/// Gives `signal` its default action, the end of the process. Ignored or blocked is inherited from
-/// the parent, and would end nothing.
+/// What to write, and the modes of the terminal as they were.
+static LAST_WORDS: OnceLock<(&[u8], Option<libc::termios>)> = OnceLock::new();
+
+/// What to write to the terminal (standard output) when the process is ended by [`end_if_spinning`]
+/// or [`alarm_on`], which leave no time for anything else. The terminal then gets back the modes it
+/// has now.
+pub fn last_words(words: &'static [u8]) {
+    let mut modes = MaybeUninit::<libc::termios>::zeroed();
+    // SAFETY: `modes` is a termios to write to, and all zeroes is a valid one.
+    let modes = unsafe { (libc::tcgetattr(libc::STDOUT_FILENO, modes.as_mut_ptr()) == 0).then(|| modes.assume_init()) };
+    let _ = LAST_WORDS.set((words, modes));
+}
+
+/// Puts the terminal back, and ends the process by the signal it came for.
+extern "C" fn on_forced_end(signal: c_int) {
+    // SAFETY: all of it is async-signal-safe. The signals are back at their default action, so the
+    // alarm ends a write that does not return, and `raise` does not either.
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::signal(signal, libc::SIG_DFL);
+        libc::alarm(1);
+        if let Some((words, modes)) = LAST_WORDS.get() {
+            if let Some(modes) = modes {
+                // In the background it would stop the process.
+                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                libc::tcsetattr(libc::STDOUT_FILENO, libc::TCSANOW, modes);
+            }
+            libc::write(libc::STDOUT_FILENO, words.as_ptr().cast(), words.len());
+        }
+        libc::raise(signal);
+    }
+}
+
+/// Has `signal` end the process, after its last words. Ignored or blocked is inherited from the
+/// parent, and would end nothing.
 fn make_fatal(signal: c_int) -> io::Result<()> {
-    // SAFETY: the default action is no handler of ours.
-    if unsafe { libc::signal(signal, libc::SIG_DFL) } == libc::SIG_ERR {
+    let handler: extern "C" fn(c_int) = on_forced_end;
+    let mut action = MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: all zeroes is a valid `sigaction` with an empty mask, and the handler keeps to what is
+    // async-signal-safe. Not deferred, the signal can still end the handler itself.
+    let rc = unsafe {
+        let action = action.assume_init_mut();
+        action.sa_sigaction = handler as libc::sighandler_t;
+        action.sa_flags = libc::SA_NODEFER;
+        libc::sigaction(signal, action, std::ptr::null_mut())
+    };
+    if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     mask(libc::SIG_UNBLOCK, signal)
+}
+
+/// Has reads of the terminal on standard input give what is there and never wait for more, as
+/// crossterm's do in the middle of an escape sequence, and after one it does not know (the side
+/// buttons of a mouse). The terminal is opened again for that: the open file the shell gave is
+/// shared with the shell and others, and would not wait for them either. Where it cannot be opened,
+/// all stays as it is.
+pub fn read_without_waiting() {
+    let mut name = [0 as c_char; 128];
+    // SAFETY: the name is written within the buffer, NUL at the end. The descriptor is ours, and
+    // takes the place of standard input, which stays open throughout.
+    unsafe {
+        if libc::ttyname_r(libc::STDIN_FILENO, name.as_mut_ptr(), name.len()) != 0 {
+            return;
+        }
+        let fd = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);
+        if fd > libc::STDIN_FILENO {
+            libc::dup2(fd, libc::STDIN_FILENO);
+            libc::close(fd);
+        }
+    }
+}
+
+/// Puts a NUL in front of what the terminal sends next. It ends an escape sequence of which no more
+/// comes (Alt-[), or the next key would be taken for its rest. On its own it is Ctrl-Space.
+pub fn end_sequence(tty: BorrowedFd<'_>) {
+    let nul: c_char = 0;
+    // SAFETY: `tty` is open for the call, which reads one byte.
+    unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCSTI, &raw const nul) };
+}
+
+/// Drops what was typed or sent by the terminal and not read yet.
+pub fn drop_input(fd: BorrowedFd<'_>) {
+    // SAFETY: `fd` is open for the call, which fails on what is no terminal.
+    unsafe { libc::tcflush(fd.as_raw_fd(), libc::TCIFLUSH) };
 }
 
 /// Runs `call`, and the kernel ends the process if that takes more than a second of CPU time.
@@ -254,26 +351,31 @@ pub(crate) fn awake_ns() -> u64 {
     (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
 }
 
-/// The CPU ticks of all cores since boot: user, system, idle, nice. 32-bit counters that wrap.
-pub(crate) fn cpu_ticks() -> io::Result<[u32; 4]> {
-    let mut info = MaybeUninit::<libc::host_cpu_load_info>::zeroed();
-    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
-    // SAFETY: `info` is HOST_CPU_LOAD_INFO_COUNT ints long, which is what the kernel writes.
-    let kr = unsafe {
-        libc::host_statistics(host(), libc::HOST_CPU_LOAD_INFO, info.as_mut_ptr().cast::<libc::integer_t>(), &mut count)
-    };
-    if kr != libc::KERN_SUCCESS || count < libc::HOST_CPU_LOAD_INFO_COUNT {
-        return Err(io::Error::other(format!("host_statistics(HOST_CPU_LOAD_INFO) failed: kern_return {kr}")));
+/// Fills `cores` with the CPU ticks of each core since boot: user, system, idle, nice. 32-bit
+/// counters that wrap.
+pub(crate) fn core_ticks(cores: &mut Vec<[u32; 4]>) -> io::Result<()> {
+    const STATES: usize = libc::CPU_STATE_MAX as usize;
+    let (mut count, mut len) = (0, 0);
+    let mut info: libc::processor_info_array_t = std::ptr::null_mut();
+    // SAFETY: the kernel allocates the array, and writes where it is and how long.
+    let kr =
+        unsafe { libc::host_processor_info(host(), libc::PROCESSOR_CPU_LOAD_INFO, &mut count, &mut info, &mut len) };
+    if kr != libc::KERN_SUCCESS || info.is_null() {
+        return Err(io::Error::other(format!("host_processor_info failed: kern_return {kr}")));
     }
-    // SAFETY: the kernel filled the structure.
-    let info = unsafe { info.assume_init() };
-    let t = info.cpu_ticks;
-    Ok([
-        t[libc::CPU_STATE_USER as usize],
-        t[libc::CPU_STATE_SYSTEM as usize],
-        t[libc::CPU_STATE_IDLE as usize],
-        t[libc::CPU_STATE_NICE as usize],
-    ])
+    // SAFETY: the array is `len` ints long, and stays until it is deallocated below.
+    let ticks = unsafe { std::slice::from_raw_parts(info, len as usize) };
+    cores.clear();
+    cores.extend(ticks.chunks_exact(STATES).take(count as usize).map(|t| {
+        [libc::CPU_STATE_USER, libc::CPU_STATE_SYSTEM, libc::CPU_STATE_IDLE, libc::CPU_STATE_NICE]
+            .map(|state| t[state as usize].cast_unsigned())
+    }));
+    #[allow(deprecated)] // libc points at the mach2 crate; the symbol itself is fine.
+    // SAFETY: the array is this task's own memory, of this size, and nothing refers to it any more.
+    unsafe {
+        libc::vm_deallocate(libc::mach_task_self(), info as libc::vm_address_t, len as usize * mem::size_of::<c_int>())
+    };
+    if cores.is_empty() { Err(io::Error::other("host_processor_info gave no cores")) } else { Ok(()) }
 }
 
 /// The load averages over 1, 5 and 15 minutes.

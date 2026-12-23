@@ -13,6 +13,7 @@ mod cli;
 mod demo;
 mod format;
 mod graph;
+mod hover;
 mod once;
 mod theme;
 mod ui;
@@ -21,23 +22,30 @@ mod ui;
 mod tests;
 
 use std::io::{self, IsTerminal, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(not(feature = "demo"))]
-use lowtide_core::{AppSampler, CpuProbe, SystemProbe, awake_or_asleep_secs};
-use lowtide_core::{Input, alarm_on, end_if_spinning, resized, take_resizes_from, wait_for_input};
+use lowtide_core::{AppSampler, ChipProbe, CpuProbe, SystemProbe, awake_or_asleep_secs};
+use lowtide_core::{
+    Input, alarm_on, drop_input, end_if_spinning, end_sequence, last_words, read_without_waiting, resized,
+    take_resizes_from, wait_for_input,
+};
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent,
+    KeyEventKind,
+};
+use ratatui::crossterm::execute;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 
 use crate::app::{Action, App};
 use crate::cli::{OnceFormat, Options, Parsed};
 #[cfg(feature = "demo")]
-use crate::demo::{AppSampler, CpuProbe, SystemProbe, awake_or_asleep_secs};
+use crate::demo::{AppSampler, ChipProbe, CpuProbe, SystemProbe, awake_or_asleep_secs};
 use crate::theme::{Depth, Theme};
 
 /// The apps take a few ms to sweep, so they are read less often than the pressure.
@@ -45,8 +53,18 @@ const APPS_EVERY_MIN: Duration = Duration::from_secs(2);
 /// The longest `poll` sleeps, so a SIGTERM is seen soon even at a long interval.
 const POLL_MAX: Duration = Duration::from_millis(500);
 /// Seconds from a stop signal to the forced end of a lowtide stuck in crossterm, whose read of the
-/// keys does not return in the middle of an escape sequence (Alt-[).
+/// keys does not return in the middle of an escape sequence (Alt-[) where the terminal could not be
+/// opened again (`read_without_waiting`), or in a write to a terminal that takes no more.
 const STOP_WITHIN: u32 = 5;
+/// What puts the terminal back when that end leaves no time for more: the mouse and the focus are
+/// no longer reported, the alternate screen is left and the cursor shown.
+const LAST_WORDS: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?1049l\x1b[?25h";
+/// The rest of an escape sequence comes sooner than this after its first byte.
+const SEQUENCE_WITHIN: Duration = Duration::from_millis(50);
+/// What the mouse did just before it was turned off is here by then, and no more than so many times
+/// is there more.
+const MOUSE_STOPS_WITHIN: Duration = Duration::from_millis(20);
+const MOUSE_STOPS_AFTER: u32 = 20;
 const DEFAULT_APPS: usize = 3;
 /// How long `--once` measures CPU use over, and the most it waits for a tick to pass.
 const ONCE_CPU_WINDOW: Duration = Duration::from_millis(500);
@@ -97,6 +115,8 @@ fn main() -> ExitCode {
         }
     }
     let theme = Theme::new(Depth::from_env(std::env::var("COLORTERM").ok().as_deref()));
+    last_words(LAST_WORDS);
+    read_without_waiting();
     // Raw mode, the alternate screen, and a panic hook that puts the terminal back first.
     let mut terminal = match ratatui::try_init() {
         Ok(t) => t,
@@ -107,8 +127,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    show_cursor_on_panic();
+    restore_the_rest_on_panic();
     let result = run(&mut terminal, &probe, &opts, &theme, &stop);
+    // A terminal that is gone is found out below.
+    if report_mouse(false).is_ok() {
+        drop_the_last_of_the_mouse();
+    }
     if ratatui::try_restore().is_err() {
         // The terminal is gone. Dropping `terminal` would panic, with nowhere to print its error.
         std::process::exit(0);
@@ -122,12 +146,34 @@ fn main() -> ExitCode {
     }
 }
 
-/// ratatui's panic hook leaves the alternate screen and raw mode but not the hidden cursor,
-/// which only `Terminal`'s drop shows again, and with `panic = "abort"` nothing is dropped.
-fn show_cursor_on_panic() {
+/// Has the terminal say what the mouse does and whether it has the focus, or stop that.
+fn report_mouse(on: bool) -> io::Result<()> {
+    if on {
+        execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)
+    } else {
+        execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)
+    }
+}
+
+/// What the mouse did meanwhile would be typed into the shell.
+fn drop_the_last_of_the_mouse() {
+    let (stdin, stdout) = (io::stdin(), io::stdout());
+    let tty = if stdin.is_terminal() { stdin.as_fd() } else { stdout.as_fd() };
+    for _ in 0..MOUSE_STOPS_AFTER {
+        if wait_for_input(tty, MOUSE_STOPS_WITHIN) != Input::Ready {
+            break;
+        }
+        drop_input(tty);
+    }
+}
+
+/// ratatui's panic hook leaves the alternate screen and raw mode but not the mouse, nor the hidden
+/// cursor, which only `Terminal`'s drop shows again, and with `panic = "abort"` nothing is dropped.
+fn restore_the_rest_on_panic() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = ratatui::crossterm::execute!(io::stdout(), ratatui::crossterm::cursor::Show);
+        let _ = report_mouse(false);
+        let _ = execute!(io::stdout(), ratatui::crossterm::cursor::Show);
         previous(info);
     }));
 }
@@ -171,12 +217,14 @@ fn run(
 ) -> io::Result<()> {
     let app_count = opts.apps.unwrap_or(DEFAULT_APPS);
     let mut app = App::new(opts.interval, app_count);
+    app.mouse = opts.mouse;
     let mut sampler = AppSampler::default();
     let mut cpu = CpuProbe::new();
+    let mut chip = ChipProbe::new();
     // A graph full from the start, by whole stories: the first frame is where one begins.
     #[cfg(feature = "demo")]
     for _ in 0..app.history.capacity().next_multiple_of(demo::STORY) {
-        app.record(probe.read(), cpu.read());
+        app.record(probe.read(), cpu.read(), chip.read());
     }
     let apps_every = opts.interval.max(APPS_EVERY_MIN);
     let now = Instant::now();
@@ -193,10 +241,15 @@ fn run(
     }
     // Whether crossterm may hold events already: it reads many keys at once and gives them singly.
     let mut held = false;
+    // Whether an escape sequence without an end was given one.
+    let mut ended = false;
     take_resizes_from(|| {
         held = ask()?;
         Ok(())
     })?;
+    if app.mouse {
+        report_mouse(true)?;
+    }
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -206,7 +259,7 @@ fn run(
                 app.record_missed(missed(clock - last, opts.interval));
             }
             last_read = Some(clock);
-            app.record(probe.read(), cpu.read());
+            app.record(probe.read(), cpu.read(), chip.read());
             next_read = advance(next_read, now, opts.interval);
             dirty = true;
         }
@@ -215,13 +268,20 @@ fn run(
             next_apps = advance(next_apps, now, apps_every);
             dirty = true;
         }
-        dirty |= resized();
+        dirty |= app.forget_resting_pointer(now);
+        if resized() {
+            // The graph is elsewhere now.
+            app.forget_pointer();
+            dirty = true;
+        }
         if dirty {
+            let mut graph = app.graph;
             terminal.draw(|frame| {
-                ui::render(frame, &app, theme);
+                graph = ui::render(frame, &app, theme);
                 #[cfg(feature = "demo")]
                 demo::stamp(frame.buffer_mut(), theme.dim().add_modifier(ratatui::style::Modifier::REVERSED));
             })?;
+            app.graph = graph;
             dirty = false;
         }
         let due = if app_count > 0 { next_read.min(next_apps) } else { next_read };
@@ -234,15 +294,33 @@ fn run(
             Input::Ready | Input::None => held = ask()?,
         }
         if !held {
-            // Input that crossterm does not see would end every wait at once: never spin on it.
-            std::thread::sleep(timeout);
+            if wait_for_input(tty, Duration::ZERO) == Input::Ready {
+                // Input that crossterm does not see would end every wait at once: never spin on it.
+                std::thread::sleep(timeout);
+            } else if !ended && wait_for_input(tty, SEQUENCE_WITHIN) == Input::None {
+                // crossterm took what there was and found no event in it.
+                end_sequence(tty);
+                ended = true;
+            }
         } else {
-            match event::read()? {
+            ended = false;
+            let event = match event::read()? {
+                Event::Key(key) if key.code == KeyCode::Esc && app.mouse => after_esc(key, tty)?,
+                event => Some(event),
+            };
+            let Some(event) = event else { continue };
+            match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => match app.key(key) {
                     Action::Quit => return Ok(()),
                     Action::Redraw => dirty = true,
+                    Action::Mouse => {
+                        report_mouse(app.mouse)?;
+                        dirty = true;
+                    }
                     Action::None => {}
                 },
+                Event::Mouse(mouse) => dirty |= app.mouse(mouse, Instant::now()) == Action::Redraw,
+                Event::FocusLost => dirty |= app.forget_pointer(),
                 Event::Resize(..) => dirty = true,
                 _ => {}
             }
@@ -254,6 +332,40 @@ fn run(
 /// Whether crossterm has an event now. It spins for good if the terminal goes just before this.
 fn ask() -> io::Result<bool> {
     end_if_spinning(|| event::poll(Duration::ZERO))
+}
+
+/// What to make of `esc`, which may be no key but the first byte of what the mouse did, cut off
+/// where the kernel's input queue was full (it holds 1022 bytes): crossterm takes that for the key,
+/// which would quit, and the rest for keys too (`[<35;60;2M`). The rest is dropped up to its end,
+/// or to what does not belong to it, which is given back.
+fn after_esc(esc: KeyEvent, tty: BorrowedFd<'_>) -> io::Result<Option<Event>> {
+    let soon = || {
+        Ok::<_, io::Error>(if ask()? || (wait_for_input(tty, SEQUENCE_WITHIN) == Input::Ready && ask()?) {
+            Some(event::read()?)
+        } else {
+            None
+        })
+    };
+    let letter = |event: &Option<Event>| match event {
+        Some(Event::Key(key)) => key.code.as_char(),
+        _ => None,
+    };
+    // What comes after the key is not a `[`.
+    if letter(&soon()?) != Some('[') {
+        return Ok(Some(Event::Key(esc)));
+    }
+    let mut next = soon()?;
+    if letter(&next) != Some('<') {
+        return Ok(next);
+    }
+    loop {
+        next = soon()?;
+        match letter(&next) {
+            Some('0'..='9' | ';') => {}
+            Some('M' | 'm') => return Ok(None),
+            _ => return Ok(next),
+        }
+    }
 }
 
 /// Readings that fell due in `elapsed` seconds since the last one, beyond the one being taken

@@ -2,7 +2,7 @@
 //! nearest xterm-256 colour elsewhere. Nothing paints a background, so the pane keeps the
 //! terminal's own.
 
-use lowtide_core::Level;
+use lowtide_core::{Level, Small};
 use ratatui::style::{Color, Modifier, Style};
 
 type Rgb = (u8, u8, u8);
@@ -11,6 +11,9 @@ const FOREGROUND: Rgb = (248, 248, 242);
 const COMMENT: Rgb = (98, 114, 164);
 const CYAN: Rgb = (139, 233, 253);
 const PURPLE: Rgb = (189, 147, 249);
+const PINK: Rgb = (255, 121, 198);
+/// Not of Dracula, whose cyan is taken by the labels.
+const SKY: Rgb = (80, 170, 255);
 const GREEN: Rgb = (80, 250, 123);
 const YELLOW: Rgb = (241, 250, 140);
 const RED: Rgb = (255, 85, 85);
@@ -61,6 +64,21 @@ impl Theme {
     /// The CPU line and its figures.
     pub fn cpu(&self) -> Color {
         self.color(PURPLE)
+    }
+
+    /// The GPU line and its figure.
+    pub fn gpu(&self) -> Color {
+        self.color(PINK)
+    }
+
+    /// The line of the Neural Engine and its figure.
+    pub fn ane(&self) -> Color {
+        self.color(SKY)
+    }
+
+    /// Its figure is grey at rest.
+    pub fn ane_figure(&self, tenths: Small) -> Style {
+        if tenths.get() == 0 { self.dim() } else { Style::new().fg(self.ane()) }
     }
 
     pub fn text(&self) -> Style {
@@ -120,6 +138,16 @@ mod tests {
         assert_eq!(Depth::from_env(Some("24BIT")), Depth::TrueColor);
         assert_eq!(Depth::from_env(Some("")), Depth::Ansi256);
         assert_eq!(Depth::from_env(None), Depth::Ansi256);
+    }
+
+    #[test]
+    fn the_colours_of_the_lines_differ_at_every_depth() {
+        for depth in [Depth::TrueColor, Depth::Ansi256] {
+            let t = Theme::new(depth);
+            let levels = [Level::Normal, Level::Warning, Level::Critical, Level::Unknown].map(|l| t.level(l));
+            let all: Vec<_> = [t.cpu(), t.gpu(), t.ane(), t.color(CYAN)].into_iter().chain(levels).collect();
+            assert!(all.iter().enumerate().all(|(i, c)| !all[..i].contains(c)), "{all:?}");
+        }
     }
 
     #[test]

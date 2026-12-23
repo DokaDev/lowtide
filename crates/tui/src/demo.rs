@@ -4,13 +4,14 @@
 //! reads this Mac.
 //!
 //! The figures tell one story of [`STORY`] readings, over and over: a calm Mac, a build that
-//! fills its memory and swaps, and calm again. They depend on nothing but the number of the
+//! fills its memory and swaps, and calm again, when Photos has the Neural Engine look through new
+//! pictures for a moment. They depend on nothing but the number of the
 //! reading, so every recording is the same.
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lowtide_core::{AppUsage, Cpu, Level, Memory, Pressure, Ranking, Reading};
+use lowtide_core::{AppUsage, Chip, Cpu, Level, Memory, Pressure, Ranking, Reading, Small, Tier};
 use ratatui::buffer::Buffer;
 use ratatui::style::Style;
 
@@ -24,6 +25,8 @@ static MARK: [u8; 18] = *b"LOWTIDE-DEMO-BUILD";
 const STAMP: &str = "DEMO";
 const GIB: f64 = (1u64 << 30) as f64;
 const CORES: u32 = 10;
+/// Of them, performance cores; the others are efficiency cores.
+const P_CORES: f64 = 4.0;
 const SEED: u64 = 0x10_7DE;
 
 /// A figure over the story: (reading, value), joined by straight lines.
@@ -44,6 +47,12 @@ const SWAP: Curve = &[(0, 0.6), (34, 0.8), (60, 3.1), (84, 7.8), (92, 8.3), (108
 
 const BUSY: Curve =
     &[(0, 9.0), (20, 12.0), (27, 58.0), (44, 78.0), (70, 90.0), (90, 84.0), (97, 32.0), (108, 13.0), (120, 9.0)];
+/// The performance cores alone. The efficiency cores have what is left of `BUSY`.
+const P_BUSY: Curve =
+    &[(0, 3.0), (20, 5.0), (27, 76.0), (44, 92.0), (70, 96.0), (90, 92.0), (97, 38.0), (108, 8.0), (120, 3.0)];
+const GPU: Curve = &[(0, 7.0), (40, 12.0), (96, 9.0), (102, 26.0), (108, 22.0), (112, 9.0), (120, 7.0)];
+/// Watts of the Neural Engine.
+const ANE: Curve = &[(0, 0.0), (100, 0.0), (102, 1.6), (105, 2.7), (108, 2.1), (110, 0.0), (120, 0.0)];
 const LOAD: Curve = &[(0, 2.1), (24, 2.0), (60, 8.4), (90, 13.2), (120, 2.1)];
 
 /// An app: its name, the memory it holds in GiB, and its CPU use in percent of one core.
@@ -108,7 +117,19 @@ fn cpu(at: usize) -> Cpu {
     let busy = (along(BUSY, at) + unrest(at, 1) * 6.0).round() as u8;
     let user = (f64::from(busy) * 0.78).round() as u8;
     let load = along(LOAD, at);
-    Cpu { busy, user, system: busy - user, load: [load, load * 0.6 + 1.0, load * 0.3 + 1.7], cores: CORES }
+    let p = (along(P_BUSY, at) + unrest(at, 60) * 3.0).round().max(0.0);
+    let cores = f64::from(CORES);
+    let e = ((f64::from(busy) * cores - p * P_CORES) / (cores - P_CORES)).round().clamp(0.0, 100.0);
+    let tier = |label, busy: f64| Some(Tier { label, busy: busy as u8 });
+    let tiers = [tier('P', p), tier('E', e), None];
+    Cpu { busy, user, system: busy - user, tiers, load: [load, load * 0.6 + 1.0, load * 0.3 + 1.7], cores: CORES }
+}
+
+fn chip(at: usize) -> Chip {
+    let gpu = along(GPU, at) + unrest(at, 61) * 2.0;
+    // At rest it draws nothing at all.
+    let ane = along(ANE, at) * (1.0 + unrest(at, 62) * 0.1);
+    Chip { gpu: Some(Small::new(gpu.round() as u8)), ane: Some(Small::new((ane * 10.0).round() as u8)) }
 }
 
 fn ranking(at: usize, top: usize) -> Ranking {
@@ -163,6 +184,18 @@ impl CpuProbe {
     }
 }
 
+pub struct ChipProbe;
+
+impl ChipProbe {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn read(&mut self) -> Chip {
+        chip(now())
+    }
+}
+
 #[derive(Default)]
 pub struct AppSampler(());
 
@@ -178,8 +211,8 @@ pub fn awake_or_asleep_secs() -> f64 {
 }
 
 /// Writes DEMO on the top row after everything else, in one place for a given pane so that it
-/// does not jump about: right of the CPU figure (in a pane one row high that is the start of the
-/// graph), at the start of the graph where the CPU figures do not fit, and right of the level
+/// does not jump about: right of the CPU or GPU figure (in a pane one or two rows high that is the
+/// start of the graph), at the start of the graph where the CPU figures do not fit, and right of the level
 /// where the graph does not fit either.
 pub fn stamp(buffer: &mut Buffer, style: Style) {
     let area = buffer.area;
@@ -192,8 +225,8 @@ pub fn stamp(buffer: &mut Buffer, style: Style) {
         let word: Vec<char> = word.chars().collect();
         top.windows(word.len()).position(|w| w == word)
     };
-    let at = match (find("cpu "), find("│"), find("%")) {
-        (Some(cpu), _, _) => cpu + "cpu 100%   ".len(),
+    let at = match (find("cpu ").or_else(|| find("gpu ")), find("│"), find("%")) {
+        (Some(cpu), _, _) => cpu + "P 100 E 100 │ ".chars().count(),
         (None, Some(_), _) => 0,
         (None, None, percent) => percent.unwrap_or(0) + "% critical ".len(),
     };
@@ -216,7 +249,7 @@ mod tests {
     fn screen(at: usize, width: u16, height: u16, stamped: bool) -> Vec<String> {
         let mut app = App::new(Duration::from_secs(1), 3);
         for i in at..=at + STORY {
-            app.record(Ok(reading(i)), Ok(Some(cpu(i))));
+            app.record(Ok(reading(i)), Ok(Some(cpu(i))), chip(i));
         }
         app.rank(ranking(at, 3));
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -258,9 +291,25 @@ mod tests {
     }
 
     #[test]
+    fn the_tiers_add_up_to_the_cpu_and_the_neural_engine_comes_on_once() {
+        for i in 0..STORY {
+            let (c, p_share) = (cpu(i), P_CORES / f64::from(CORES));
+            let [Some(p), Some(e), None] = c.tiers else { panic!("{c:?}") };
+            assert!(p.busy <= 100 && chip(i).gpu.is_some_and(|g| g.get() <= 100), "{i}");
+            let all = f64::from(p.busy) * p_share + f64::from(e.busy) * (1.0 - p_share);
+            assert!((all - f64::from(c.busy)).abs() <= 1.0, "{i}: {c:?}");
+        }
+        let mut on: Vec<bool> = (0..STORY).map(|i| chip(i).ane.unwrap().get() > 0).collect();
+        on.dedup();
+        assert_eq!(on, [false, true, false]);
+    }
+
+    #[test]
     fn every_curve_covers_the_story_and_ends_where_it_began() {
         let apps = APPS.iter().flat_map(|&(_, memory, cpu)| [memory, cpu]);
-        for curve in [PRESSURE, APP, WIRED, COMPRESSED, CACHED, SWAP, BUSY, LOAD].into_iter().chain(apps) {
+        for curve in
+            [PRESSURE, APP, WIRED, COMPRESSED, CACHED, SWAP, BUSY, P_BUSY, GPU, ANE, LOAD].into_iter().chain(apps)
+        {
             assert!(curve.is_sorted_by(|a, b| a.0 < b.0), "{curve:?}");
             let (first, last) = (curve[0], curve[curve.len() - 1]);
             assert_eq!((first.0, last.0, first.1), (0, STORY, last.1), "{curve:?}");
@@ -279,7 +328,7 @@ mod tests {
 
     #[test]
     fn in_a_pane_with_room_the_stamp_hides_nothing_and_stays_put() {
-        for height in 2..=7 {
+        for height in 3..=7 {
             let mut places = Vec::new();
             for at in (0..STORY).step_by(5) {
                 let (plain, stamped) = (screen(at, 150, height, false), screen(at, 150, height, true));
