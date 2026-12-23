@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(not(feature = "demo"))]
-use lowtide_core::{AppSampler, CpuProbe, SystemProbe, awake_or_asleep_secs};
+use lowtide_core::{AppSampler, ChipProbe, CpuProbe, SystemProbe, awake_or_asleep_secs};
 use lowtide_core::{Input, alarm_on, end_if_spinning, resized, take_resizes_from, wait_for_input};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -37,7 +37,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use crate::app::{Action, App};
 use crate::cli::{OnceFormat, Options, Parsed};
 #[cfg(feature = "demo")]
-use crate::demo::{AppSampler, CpuProbe, SystemProbe, awake_or_asleep_secs};
+use crate::demo::{AppSampler, ChipProbe, CpuProbe, SystemProbe, awake_or_asleep_secs};
 use crate::theme::{Depth, Theme};
 
 /// The apps take a few ms to sweep, so they are read less often than the pressure.
@@ -173,10 +173,11 @@ fn run(
     let mut app = App::new(opts.interval, app_count);
     let mut sampler = AppSampler::default();
     let mut cpu = CpuProbe::new();
+    let mut chip = ChipProbe::new();
     // A graph full from the start, by whole stories: the first frame is where one begins.
     #[cfg(feature = "demo")]
     for _ in 0..app.history.capacity().next_multiple_of(demo::STORY) {
-        app.record(probe.read(), cpu.read());
+        app.record(probe.read(), cpu.read(), chip.read());
     }
     let apps_every = opts.interval.max(APPS_EVERY_MIN);
     let now = Instant::now();
@@ -206,7 +207,7 @@ fn run(
                 app.record_missed(missed(clock - last, opts.interval));
             }
             last_read = Some(clock);
-            app.record(probe.read(), cpu.read());
+            app.record(probe.read(), cpu.read(), chip.read());
             next_read = advance(next_read, now, opts.interval);
             dirty = true;
         }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lowtide_core::{AppUsage, Cpu, History, Ranking, Reading, Sample};
+use lowtide_core::{AppUsage, Chip, Cpu, History, Ranking, Reading, Sample, Small};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Readings folded into one braille dot column of the graph, per zoom step; a character
@@ -13,17 +13,26 @@ pub const ZOOMS: [usize; 4] = [1, 10, 60, 300];
 /// once.
 const HISTORY_DOTS: usize = 480;
 
+/// What the second line of the graph is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Second {
+    Cpu,
+    Gpu,
+}
+
 pub struct App {
     pub interval: Duration,
     pub history: History,
     pub reading: Option<Reading>,
     pub error: Option<String>,
     pub cpu: Option<Cpu>,
+    pub chip: Chip,
     /// Apps by memory, and by CPU.
     pub apps: Vec<AppUsage>,
     pub cpu_apps: Vec<AppUsage>,
     pub app_count: usize,
     pub zoom: usize,
+    pub second: Second,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,39 +50,40 @@ impl App {
             reading: None,
             error: None,
             cpu: None,
+            chip: Chip::default(),
             apps: Vec::new(),
             cpu_apps: Vec::new(),
             app_count,
             zoom: 0,
+            second: Second::Cpu,
         }
     }
 
     /// Takes a reading, or keeps the last one on screen and shows why it failed. A CPU reading
-    /// that is not there yet (the first) or failed leaves a gap in its line only.
-    pub fn record(&mut self, reading: std::io::Result<Reading>, cpu: std::io::Result<Option<Cpu>>) {
+    /// that is not there yet (the first) or failed leaves a gap in its line only, and so does a part
+    /// of the chip that cannot be read.
+    pub fn record(&mut self, reading: std::io::Result<Reading>, cpu: std::io::Result<Option<Cpu>>, chip: Chip) {
         // No tick since the last reading: the figure stands, and the line carries on from it. A
         // failed reading clears both.
-        let busy = match cpu {
-            Ok(Some(c)) => {
-                self.cpu = Some(c);
-                Some(c.busy)
-            }
-            Ok(None) => self.cpu.map(|c| c.busy),
-            Err(_) => {
-                self.cpu = None;
-                None
-            }
-        };
+        match cpu {
+            Ok(Some(c)) => self.cpu = Some(c),
+            Ok(None) => {}
+            Err(_) => self.cpu = None,
+        }
+        self.chip = chip;
+        self.history.push(Sample {
+            pressure: reading.as_ref().ok().map(|r| r.pressure),
+            cpu: self.cpu.map(|c| Small::new(c.busy)),
+            tiers: self.cpu.map(|c| c.tiers.map(|t| t.map(|t| Small::new(t.busy)))).unwrap_or_default(),
+            gpu: chip.gpu,
+            ane: chip.ane,
+        });
         match reading {
             Ok(r) => {
-                self.history.push(Sample { pressure: Some(r.pressure), cpu: busy });
                 self.reading = Some(r);
                 self.error = None;
             }
-            Err(e) => {
-                self.history.push(Sample { pressure: None, cpu: busy });
-                self.error = Some(e.to_string());
-            }
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
@@ -104,6 +114,15 @@ impl App {
             }
             KeyCode::Char('Z') => {
                 self.zoom = (self.zoom + ZOOMS.len() - 1) % ZOOMS.len();
+                Action::Redraw
+            }
+            KeyCode::Char('g') => {
+                self.second = match self.second {
+                    // There would be no line to show.
+                    Second::Cpu if self.chip.gpu.is_none() => return Action::None,
+                    Second::Cpu => Second::Gpu,
+                    Second::Gpu => Second::Cpu,
+                };
                 Action::Redraw
             }
             _ => Action::None,

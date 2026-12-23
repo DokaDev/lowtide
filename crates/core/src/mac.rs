@@ -1,11 +1,14 @@
-//! The only place that talks to the kernel: sysctl, the Mach host statistics and libproc, and
-//! waiting for the terminal and signals.
+//! The only place that talks to the kernel: sysctl, the Mach host statistics and libproc, IOKit
+//! and IOReport (in [`iokit`]), and waiting for the terminal and signals.
 //!
 //! Of the Mac it only reads; what it sets are this process's own signal handlers and alarm. Each
 //! call is a thin, safe wrapper that turns a failure into `None` or an `io::Error`, so nothing
 //! else touches `unsafe`.
 
 #![allow(unsafe_code)]
+
+mod clpc;
+mod iokit;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
@@ -15,6 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub(crate) use self::iokit::{AneEnergy, Gpus, core_types};
 use crate::apps::Usage;
 
 /// Reads a sysctl into a plain value of exactly its size.
@@ -61,6 +65,22 @@ pub(crate) fn sysctl_uint(name: &CStr) -> io::Result<u64> {
         4 | 8 => Ok(value),
         _ => Err(io::Error::other(format!("sysctl {name:?} is {len} bytes"))),
     }
+}
+
+/// A text sysctl, of up to 127 bytes.
+pub(crate) fn sysctl_string(name: &CStr) -> io::Result<String> {
+    let mut text = [0u8; 128];
+    // The last byte stays 0.
+    let mut len = text.len() - 1;
+    // SAFETY: `text` is writable for `len` bytes, and the kernel writes at most `len`.
+    let rc = unsafe {
+        libc::sysctlbyname(name.as_ptr(), text.as_mut_ptr().cast::<c_void>(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let text = CStr::from_bytes_until_nul(&text).map_err(io::Error::other)?;
+    Ok(text.to_string_lossy().into_owned())
 }
 
 /// Seconds since an arbitrary point, counting time the Mac spent asleep. (`Instant` on macOS
@@ -254,26 +274,31 @@ pub(crate) fn awake_ns() -> u64 {
     (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
 }
 
-/// The CPU ticks of all cores since boot: user, system, idle, nice. 32-bit counters that wrap.
-pub(crate) fn cpu_ticks() -> io::Result<[u32; 4]> {
-    let mut info = MaybeUninit::<libc::host_cpu_load_info>::zeroed();
-    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
-    // SAFETY: `info` is HOST_CPU_LOAD_INFO_COUNT ints long, which is what the kernel writes.
-    let kr = unsafe {
-        libc::host_statistics(host(), libc::HOST_CPU_LOAD_INFO, info.as_mut_ptr().cast::<libc::integer_t>(), &mut count)
-    };
-    if kr != libc::KERN_SUCCESS || count < libc::HOST_CPU_LOAD_INFO_COUNT {
-        return Err(io::Error::other(format!("host_statistics(HOST_CPU_LOAD_INFO) failed: kern_return {kr}")));
+/// Fills `cores` with the CPU ticks of each core since boot: user, system, idle, nice. 32-bit
+/// counters that wrap.
+pub(crate) fn core_ticks(cores: &mut Vec<[u32; 4]>) -> io::Result<()> {
+    const STATES: usize = libc::CPU_STATE_MAX as usize;
+    let (mut count, mut len) = (0, 0);
+    let mut info: libc::processor_info_array_t = std::ptr::null_mut();
+    // SAFETY: the kernel allocates the array, and writes where it is and how long.
+    let kr =
+        unsafe { libc::host_processor_info(host(), libc::PROCESSOR_CPU_LOAD_INFO, &mut count, &mut info, &mut len) };
+    if kr != libc::KERN_SUCCESS || info.is_null() {
+        return Err(io::Error::other(format!("host_processor_info failed: kern_return {kr}")));
     }
-    // SAFETY: the kernel filled the structure.
-    let info = unsafe { info.assume_init() };
-    let t = info.cpu_ticks;
-    Ok([
-        t[libc::CPU_STATE_USER as usize],
-        t[libc::CPU_STATE_SYSTEM as usize],
-        t[libc::CPU_STATE_IDLE as usize],
-        t[libc::CPU_STATE_NICE as usize],
-    ])
+    // SAFETY: the array is `len` ints long, and stays until it is deallocated below.
+    let ticks = unsafe { std::slice::from_raw_parts(info, len as usize) };
+    cores.clear();
+    cores.extend(ticks.chunks_exact(STATES).take(count as usize).map(|t| {
+        [libc::CPU_STATE_USER, libc::CPU_STATE_SYSTEM, libc::CPU_STATE_IDLE, libc::CPU_STATE_NICE]
+            .map(|state| t[state as usize].cast_unsigned())
+    }));
+    #[allow(deprecated)] // libc points at the mach2 crate; the symbol itself is fine.
+    // SAFETY: the array is this task's own memory, of this size, and nothing refers to it any more.
+    unsafe {
+        libc::vm_deallocate(libc::mach_task_self(), info as libc::vm_address_t, len as usize * mem::size_of::<c_int>())
+    };
+    if cores.is_empty() { Err(io::Error::other("host_processor_info gave no cores")) } else { Ok(()) }
 }
 
 /// The load averages over 1, 5 and 15 minutes.

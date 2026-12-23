@@ -1,9 +1,9 @@
-//! The screen, from left to right: the busiest apps, the CPU figures, the graph with both
-//! lines, the memory figures, the apps holding the most memory. Built for a pane 1 to 7 rows
+//! The screen, from left to right: the busiest apps, the figures of the CPU, the GPU and the
+//! Neural Engine, the graph, the memory figures, the apps holding the most memory. Built for a pane 1 to 7 rows
 //! high; every row added shows more. When the pane narrows the busiest apps go first, then the
 //! memory apps, the CPU figures and the graph; the memory figures stay to the last.
 
-use lowtide_core::{AppUsage, Cpu};
+use lowtide_core::{AppUsage, Chip, Cpu, Small, Tier};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::App;
+use crate::app::{App, Second};
 use crate::format;
 use crate::graph::LineGraph;
 use crate::theme::Theme;
@@ -98,26 +98,54 @@ fn width_of(lines: &[Line<'_>]) -> u16 {
     lines.iter().map(Line::width).max().unwrap_or(0).try_into().unwrap_or(u16::MAX)
 }
 
-/// The CPU figures, padded like the memory ones so the columns stay put.
+/// The figures of the CPU, the GPU and the Neural Engine, padded like the memory ones so the
+/// columns stay put.
 pub fn cpu_lines<'a>(app: &App, theme: &Theme, height: u16) -> Vec<Line<'a>> {
-    let label = Style::new().fg(theme.cpu());
     let Some(cpu) = app.cpu else {
-        // As wide as the lines to come, so the graph does not move when they arrive.
-        let width = usize::from(width_of(&cpu_figure_lines(&Cpu::default(), theme, height)));
+        // As wide as the lines to come, so the graph does not move when they arrive. The power of
+        // the Neural Engine comes with them, so nothing says yet whether there is one.
+        let tier = |label| Some(Tier { label, busy: 0 });
+        let cpu = Cpu { tiers: [tier('P'), tier('E'), None], ..Cpu::default() };
+        let chip = Chip { gpu: app.chip.gpu, ane: Some(Small::new(0)) };
+        let width = usize::from(width_of(&cpu_figure_lines(&cpu, chip, app.second, theme, height)));
         let waiting = Line::from(vec![
-            Span::styled("cpu ", label),
+            Span::styled("cpu ", Style::new().fg(theme.cpu())),
             Span::styled(format!("{:<w$}", "   …", w = width.saturating_sub(4)), theme.dim()),
         ]);
         return vec![waiting];
     };
-    cpu_figure_lines(&cpu, theme, height)
+    cpu_figure_lines(&cpu, app.chip, app.second, theme, height)
 }
 
-fn cpu_figure_lines<'a>(cpu: &Cpu, theme: &Theme, height: u16) -> Vec<Line<'a>> {
+/// As many as the height allows, most telling first. What this Mac does not say has no line, and
+/// the next one moves up.
+fn cpu_figure_lines<'a>(cpu: &Cpu, chip: Chip, second: Second, theme: &Theme, height: u16) -> Vec<Line<'a>> {
     let label = Style::new().fg(theme.cpu());
+    // The figure of the line in the graph is bold.
+    let drawn = |style: Style, of: Second| if second == of { style.add_modifier(Modifier::BOLD) } else { style };
     let busy = Line::from(vec![
         Span::styled("cpu ", label),
-        Span::styled(format!("{:>3}%", cpu.busy), label.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{:>3}%", cpu.busy), drawn(label, Second::Cpu)),
+    ]);
+    let tiers = join(cpu.tiers.iter().flatten().map(|t| {
+        vec![Span::styled(format!("{} ", t.label), label), Span::styled(format!("{:>3}", t.busy), theme.text())]
+    }));
+    let gpu = chip.gpu.map(|percent| {
+        let label = Style::new().fg(theme.gpu());
+        vec![Span::styled("gpu ", label), Span::styled(format!("{:>3}%", percent.get()), drawn(label, Second::Gpu))]
+    });
+    let ane = chip.ane.map(|tenths| match tenths.get() {
+        0 => vec![Span::styled("ane    0W", theme.dim())],
+        n => {
+            let watts = format!("{:>4}W", format!("{}.{}", n / 10, n % 10));
+            vec![Span::styled(format!("ane {watts}"), Style::new().fg(theme.ane()))]
+        }
+    });
+    let load1 =
+        Line::from(vec![Span::styled("load ", label), Span::styled(format!("{:>5.1}", cpu.load[0]), theme.text())]);
+    let load = Line::from(vec![
+        Span::styled("load ", label),
+        Span::styled(format!("{:>5.1} {:>5.1} {:>5.1}", cpu.load[0], cpu.load[1], cpu.load[2]), theme.text()),
     ]);
     let split = Line::from(vec![
         Span::styled("usr ", label),
@@ -125,24 +153,31 @@ fn cpu_figure_lines<'a>(cpu: &Cpu, theme: &Theme, height: u16) -> Vec<Line<'a>> 
         Span::styled(" sys ", label),
         Span::styled(format!("{:>3}", cpu.system), theme.text()),
     ]);
-    let load1 =
-        Line::from(vec![Span::styled("load ", label), Span::styled(format!("{:>5.1}", cpu.load[0]), theme.text())]);
-    let load = Line::from(vec![
-        Span::styled("load ", label),
-        Span::styled(format!("{:>5.1} {:>5.1} {:>5.1}", cpu.load[0], cpu.load[1], cpu.load[2]), theme.text()),
-    ]);
     let cores =
         Line::from(vec![Span::styled("cores ", label), Span::styled(format!("{:>4}", cpu.cores), theme.text())]);
-    match height {
-        0 | 1 => vec![busy],
-        2 => vec![busy, split],
-        3 => vec![busy, split, load1],
-        h => {
-            let mut lines = vec![busy, split, load, cores];
-            lines.truncate(usize::from(h));
-            lines
+
+    // One or two rows have no room for the GPU, but its figure goes with its line.
+    let gpu_drawn = second == Second::Gpu && gpu.is_some();
+    let mut lines = match height {
+        0 | 1 if gpu_drawn => vec![join(gpu)],
+        2 if gpu_drawn => vec![busy, join(gpu.into_iter().chain(ane))],
+        h => vec![busy, tiers, join(gpu.into_iter().chain(ane)), if h <= 3 { load1 } else { load }, split, cores],
+    };
+    lines.retain(|line| line.width() > 0);
+    lines.truncate(usize::from(height.max(1)));
+    lines
+}
+
+/// The figures of one line, a space between them.
+fn join<'a>(figures: impl IntoIterator<Item = Vec<Span<'a>>>) -> Line<'a> {
+    let mut spans = Vec::new();
+    for figure in figures {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
         }
+        spans.extend(figure);
     }
+    Line::from(spans)
 }
 
 fn separator<'a>(theme: &Theme, height: u16) -> Paragraph<'a> {

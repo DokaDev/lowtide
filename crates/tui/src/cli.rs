@@ -16,7 +16,7 @@ Options:
   -h, --help             print this help
   -V, --version          print the version
 
-Keys: q quit · z zoom the graph out and back";
+Keys: q quit · z zoom the graph out and back · g graph the GPU or the CPU";
 
 /// What `--version` adds in a demo build, so that nobody takes it for the real one.
 const DEMO: &str = if cfg!(feature = "demo") { " (demo: simulated Mac)" } else { "" };
