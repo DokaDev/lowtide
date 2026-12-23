@@ -1,0 +1,41 @@
+# cargo-deny (https://embarkstudios.github.io/cargo-deny/): `cargo deny check`.
+# CI runs it on every push and pull request, and its advisories again every week.
+
+[graph]
+all-features = true
+# Releases are built for Apple Silicon only: what is checked is what ships and what its tests
+# pull in.
+targets = ["aarch64-apple-darwin"]
+
+[advisories]
+# RustSec advisories of every crate in the lock file. An ignored one says here why it does not
+# apply.
+ignore = []
+# For every crate in the tree, not only the ones lowtide names itself.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+[licenses]
+# What the dependencies use today, all permissive, and the same list as about.toml (the
+# third-party notices). Another licence is a decision to make, in both files.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# The licences of what only the tests pull in are held to the list too.
+include-dev = true
+unused-allowed-license = "warn"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

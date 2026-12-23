@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
 description = "Memory pressure of your Mac, in a terminal pane a few rows high"
 keywords = ["macos", "memory", "pressure", "tui", "swap"]
 categories = ["command-line-utilities"]
+repository = "https://github.com/DokaDev/lowtide"
+homepage = "https://github.com/DokaDev/lowtide"
 publish = false
 
 [workspace.dependencies]

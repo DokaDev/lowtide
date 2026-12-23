@@ -19,20 +19,86 @@ env:
 
 # lowtide reads macOS kernel interfaces and builds on macOS only. The toolchain comes from
 # rust-toolchain.toml. A few tests read the runner's own memory; nothing is changed.
+#
+# A release needs every job here to have succeeded, by name: .github/scripts/release-gate.sh.
 jobs:
   check:
     name: fmt, clippy, tests
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # lowtide on a simulated Mac (feature `demo`), which is never shipped.
+      - run: cargo clippy -p lowtide --all-targets --features demo --locked -- -D warnings
+      - run: cargo test -p lowtide --features demo --locked
+      # The release's check, on both builds as a release makes them (LTO, stripped): it passes the
+      # real one, and it fails the demo for the marker, so it cannot pass for want of anything to
+      # find.
+      - name: The demo build is told apart
+        run: |
+          cargo build --release --locked -p lowtide
+          bash .github/scripts/no-demo.sh target/release/lowtide
+          cargo build --release --locked -p lowtide --features demo
+          if said=$(bash .github/scripts/no-demo.sh target/release/lowtide 2>&1); then
+            echo "the check of the release does not see a demo build: $said" >&2
+            exit 1
+          fi
+          if [[ $said != *"is a demo build"* ]]; then
+            printf 'the demo build failed the check for another reason:\n%s\n' "$said" >&2
+            exit 1
+          fi
 
+  # The workflows (with the shell of their steps) and the scripts they run.
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: bash .github/scripts/check-tools.sh actionlint
+      - run: actionlint -color
+      - run: shellcheck .github/scripts/*.sh scripts/*.sh docs/demo/*.sh
+      # Every picture the README shows is one a tape makes, so none is a link to nothing.
+      - name: The pictures the README shows
+        run: bash .github/scripts/demo-refs.sh
+
+  # Advisories, licences (permissive only), bans and sources of the dependencies: deny.toml.
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cargo-deny
+        run: bash .github/scripts/check-tools.sh cargo-deny
+      - run: cargo deny --log-level warn --all-features check
+
+  # rust-toolchain.toml pins a newer Rust than the rust-version Cargo.toml promises, so the jobs
+  # above say nothing about the older one.
   msrv:
-    name: builds on the declared rust-version
+    name: minimum Rust version
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88.0
-      - run: cargo +1.88.0 check --workspace --locked
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The rust-version of Cargo.toml
+        run: |
+          msrv=$(sed -nE 's/^rust-version = "(.*)"$/\1/p' Cargo.toml)
+          if [[ -z $msrv ]]; then
+            echo "no rust-version in Cargo.toml" >&2
+            exit 1
+          fi
+          rustup toolchain install "$msrv" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --workspace --locked

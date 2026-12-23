@@ -1,14 +1,19 @@
-//! The only place that talks to the kernel: sysctl, the Mach host statistics and libproc.
+//! The only place that talks to the kernel: sysctl, the Mach host statistics and libproc, and
+//! waiting for the terminal and signals.
 //!
-//! Everything here reads; nothing writes a sysctl. Each call is a thin, safe wrapper that turns
-//! a failure into `None` or an `io::Error`, so the rest of the crate never touches `unsafe`.
+//! Of the Mac it only reads; what it sets are this process's own signal handlers and alarm. Each
+//! call is a thin, safe wrapper that turns a failure into `None` or an `io::Error`, so nothing
+//! else touches `unsafe`.
 
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
 use std::mem::{self, MaybeUninit};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::apps::Usage;
 
@@ -68,6 +73,118 @@ pub fn awake_or_asleep_secs() -> f64 {
         return 0.0;
     }
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// What [`wait_for_input`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    Ready,
+    /// The other end is gone, with or without input left to read.
+    HungUp,
+    /// The time passed, or a signal came.
+    None,
+}
+
+/// Sleeps until `fd` has input or has hung up, a signal comes, or `timeout` passes.
+pub fn wait_for_input(fd: BorrowedFd<'_>, timeout: Duration) -> Input {
+    let mut fds = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // Rounded up, or the last fraction of a millisecond would be spent spinning.
+    let ms = timeout.as_micros().div_ceil(1000).try_into().unwrap_or(c_int::MAX);
+    // SAFETY: `fds` is one valid `pollfd`, and `fd` is open for the call.
+    let ready = unsafe { libc::poll(&mut fds, 1, ms) };
+    match fds.revents {
+        _ if ready <= 0 => Input::None,
+        found if found & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 => Input::HungUp,
+        _ => Input::Ready,
+    }
+}
+
+/// Blocks or unblocks one signal, as `how` says.
+fn mask(how: c_int, signal: c_int) -> io::Result<()> {
+    let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `sigemptyset` fills `set` before it is read.
+    let rc = unsafe {
+        libc::sigemptyset(set.as_mut_ptr());
+        libc::sigaddset(set.as_mut_ptr(), signal);
+        libc::sigprocmask(how, set.as_ptr(), std::ptr::null_mut())
+    };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Gives `signal` its default action, the end of the process. Ignored or blocked is inherited from
+/// the parent, and would end nothing.
+fn make_fatal(signal: c_int) -> io::Result<()> {
+    // SAFETY: the default action is no handler of ours.
+    if unsafe { libc::signal(signal, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    mask(libc::SIG_UNBLOCK, signal)
+}
+
+/// Runs `call`, and the kernel ends the process if that takes more than a second of CPU time.
+/// Time spent asleep does not count.
+pub fn end_if_spinning<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let limit = |secs| {
+        let none = libc::timeval { tv_sec: 0, tv_usec: 0 };
+        let timer = libc::itimerval { it_interval: none, it_value: libc::timeval { tv_sec: secs, tv_usec: 0 } };
+        // SAFETY: `timer` is a valid timer to read, and the old one is not asked for.
+        let rc = unsafe { libc::setitimer(libc::ITIMER_PROF, &timer, std::ptr::null_mut()) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    };
+    make_fatal(libc::SIGPROF)?;
+    limit(1)?;
+    let result = call();
+    limit(0)?;
+    result
+}
+
+/// Has each of `signals` also start an alarm: the kernel ends the process if it is still here
+/// `secs` later, whatever it is stuck in.
+pub fn alarm_on(signals: &[c_int], secs: u32) -> io::Result<()> {
+    make_fatal(libc::SIGALRM)?;
+    for &signal in signals {
+        let start = move || {
+            // SAFETY: only sets a timer.
+            unsafe { libc::alarm(secs) };
+        };
+        // SAFETY: `alarm` is async-signal-safe, and the handler does nothing else.
+        unsafe { signal_hook::low_level::register(signal, start) }?;
+    }
+    Ok(())
+}
+
+static RESIZED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_resize(_: c_int) {
+    RESIZED.store(true, Ordering::Relaxed);
+}
+
+/// Runs `setup`, then has SIGWINCH do nothing but set what [`resized`] tells, in place of the
+/// handler `setup` installed, which never sees one.
+pub fn take_resizes_from(setup: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    mask(libc::SIG_BLOCK, libc::SIGWINCH)?;
+    let taken = setup().and_then(|()| watch_resizes());
+    mask(libc::SIG_UNBLOCK, libc::SIGWINCH)?;
+    taken
+}
+
+fn watch_resizes() -> io::Result<()> {
+    let handler: extern "C" fn(c_int) = on_resize;
+    let mut action = MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: all zeroes is a valid `sigaction` (no flags, an empty mask), and the handler only
+    // stores to an atomic.
+    let rc = unsafe {
+        let action = action.assume_init_mut();
+        action.sa_sigaction = handler as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGWINCH, action, std::ptr::null_mut())
+    };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Whether the terminal was resized since the last call.
+pub fn resized() -> bool {
+    RESIZED.swap(false, Ordering::Relaxed)
 }
 
 /// Swap in use and allocated, in bytes. The total grows and shrinks with the swap files.
@@ -328,6 +445,19 @@ mod tests {
         assert_eq!(parse_procargs2(&buf), Some(vec!["node".into(), "/x/server.js".into(), "--stdio".into()]));
         assert_eq!(parse_procargs2(&buf[..10]), None);
         assert_eq!(parse_procargs2(&[]), None);
+    }
+
+    #[test]
+    fn input_and_hangup_are_told_apart() {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        let (near, mut far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let look = || wait_for_input(near.as_fd(), Duration::from_millis(1));
+        assert_eq!(look(), Input::None);
+        far.write_all(b"q").unwrap();
+        assert_eq!(look(), Input::Ready);
+        drop(far);
+        assert_eq!(look(), Input::HungUp);
     }
 
     #[test]

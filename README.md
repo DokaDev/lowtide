@@ -6,11 +6,9 @@ If you keep Activity Monitor open just to watch the Memory Pressure graph, lowti
 graph in a tmux pane instead, with CPU use drawn over it, the figures that explain both, and
 the apps behind them.
 
-```
- 250% cargo         │ cpu  59%        │        ⢀⣀⠤⠔⠊⠉⠑⠢⣀ │  62% warning           │  7.3G claude
-  19% claude        │ usr  33 sys  26 │ ⠉⠒⠤⣀⣀⠤⠒⠉⠁       ⠈⠢ │ used  14.7G/18.0G      │  6.0G Google Chrome
-  11% Slack         │ load   7.3      │                  │ comp   5.6G swap   8.9G │  1.6G ChatGPT
-```
+![lowtide in a pane five rows high: a build starts, memory pressure climbs from green through yellow to red while the Mac swaps, and falls back once the build ends](https://dokadev.github.io/lowtide/demo/hero.gif)
+
+These are simulated values from a demo build of lowtide that is not shipped, marked DEMO on screen.
 
 - **The graph** draws two lines in braille, 0 to 100 %: memory pressure in the colour of its
   level (green, yellow, red, as in Activity Monitor), CPU in purple.
@@ -28,10 +26,20 @@ lowtide itself stays out of the way: one thread, about 3 MB, well under 1 % of o
 
 ## Install
 
-Requires macOS and Rust 1.88 or newer (the repository pins 1.93.0 for development, which
-rustup fetches by itself). lowtide is not on crates.io; install it from a clone:
+```sh
+brew install dokadev/tap/lowtide
+```
+
+This installs a ready-made binary, for Apple Silicon Macs only. The same binary is in the
+archive of each [release](https://github.com/DokaDev/lowtide/releases).
+
+Or build it from source, on macOS with Rust 1.88 or newer (the repository pins 1.93.0 for
+development, which rustup fetches by itself). lowtide is not on crates.io; install it from a
+clone:
 
 ```sh
+git clone https://github.com/DokaDev/lowtide
+cd lowtide
 cargo install --locked --path crates/tui
 ```
 
@@ -68,14 +76,17 @@ In tmux, a thin pane under your work:
 tmux split-window -v -l 3 lowtide
 ```
 
+![lowtide in a pane three rows high: memory pressure critical, a build at the top of both lists of apps](https://dokadev.github.io/lowtide/demo/small.png)
+
 or in the status bar:
 
 ```tmux
-set -g status-right '#(~/.cargo/bin/lowtide --tmux)'
+set -g status-right '#(/opt/homebrew/bin/lowtide --tmux)'
 set -g status-interval 5
 ```
 
-tmux runs `#()` with its own `PATH`, so the full path is safest.
+tmux runs `#()` with its own `PATH`, so the full path is safest: the one above is Homebrew's, and
+`cargo install` puts lowtide in `~/.cargo/bin`.
 
 ## What it cannot see
 
@@ -84,9 +95,17 @@ tmux runs `#()` with its own `PATH`, so the full path is safest.
   apps; the system-wide figures include them.
 - **Apps add up to more than RAM.** A footprint counts compressed and swapped memory at full
   size. It says how much an app holds, not how much RAM it occupies.
+
 Which app answers for a process comes from `responsibility_get_pid_responsible_for_pid`, a
 private macOS call looked up at run time. Without it lowtide groups by the app bundle on each
 process's path.
+
+## The pictures
+
+They are recorded with [VHS](https://github.com/charmbracelet/vhs) from the demo build (feature
+`demo`: a simulated Mac, never shipped), again for each release. With `vhs`, `ttyd`, `ffmpeg` and
+JetBrainsMono Nerd Font installed, `bash docs/demo/render.sh <out-dir>` makes them again, and
+fails when a screen no longer matches its tape.
 
 ## Licence
 

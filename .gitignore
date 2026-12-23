@@ -3,3 +3,6 @@ target/
 *.exit
 .DS_Store
 dist/
+demo-out/
+THIRD-PARTY-NOTICES.html
+lowtide.rb

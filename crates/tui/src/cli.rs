@@ -18,6 +18,9 @@ Options:
 
 Keys: q quit · z zoom the graph out and back";
 
+/// What `--version` adds in a demo build, so that nobody takes it for the real one.
+const DEMO: &str = if cfg!(feature = "demo") { " (demo: simulated Mac)" } else { "" };
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub interval: Duration,
@@ -60,7 +63,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
         }
         match flag.as_str() {
             "-h" | "--help" => return Parsed::Exit(USAGE.to_owned()),
-            "-V" | "--version" => return Parsed::Exit(format!("lowtide {}", env!("CARGO_PKG_VERSION"))),
+            "-V" | "--version" => return Parsed::Exit(format!("lowtide {}{DEMO}", env!("CARGO_PKG_VERSION"))),
             "-i" | "--interval" => {
                 let v = match value("--interval") {
                     Ok(v) => v,
